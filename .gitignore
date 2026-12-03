@@ -1,0 +1,9 @@
+.shaman_bm25.db
+.shaman_bm25.db-journal
+.shaman_bm25.db-wal
+.shaman_bm25.db-shm
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+dist/

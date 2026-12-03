@@ -1,0 +1,42 @@
+[project]
+name = "shaman"
+version = "0.1.0"
+description = "Local-first, model-agnostic multi-timeframe memory engine"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["fastmcp>=2.0"]
+
+[project.scripts]
+shaman = "shaman.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shaman"]
+
+[dependency-groups]
+dev = ["pytest>=8.0", "ruff>=0.14", "ty>=0.0.1a23"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = ["COM812", "ISC001", "D100", "D104", "D203", "D213"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.ty.environment]
+python-version = "3.12"
+root = ["src", "tests"]
+
+[tool.ty.rules]
+all = "error"
+
+[tool.ty.terminal]
+error-on-warning = true
