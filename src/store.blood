@@ -1,0 +1,414 @@
+namespace shaman
+
+priv const CACHE_FILES: [str; 4] = [
+    ".shaman_bm25.db",
+    ".shaman_bm25.db-journal",
+    ".shaman_bm25.db-wal",
+    ".shaman_bm25.db-shm",
+]
+
+priv const NS_PER_DAY: i64 = 86_400_000_000_000
+
+/// Read source notes and prepare derived views in one local vault.
+pub struct ShamanStore {
+    pub root: str
+}
+
+/// Construct a store pointing directly at a resolved vault path (ideal for hermetic MemFs tests).
+pub fn ShamanStore.at_root(root: str) -> ShamanStore {
+    ShamanStore { root: std.path.normalize(root) }
+}
+
+priv fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.home_dir() ?? path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.home_dir() is .Some(home) {
+            let tail: view str = path[2..path.len()]
+            return std.path.join(home, tail.to_owned())
+        }
+    }
+    path.clone()
+}
+
+/// Resolve a vault directory (expanding `~` and making relative paths absolute).
+pub fn ShamanStore.open(directory: str) -> ShamanStore needs { std.sys.Env, std.sys.Fs } fails { ShamanError } {
+    let expanded = expand_tilde(directory)
+    // First try direct symlink resolution if the directory already exists.
+    if (try std.sys.Fs.resolve(expanded)) is .Ok(resolved) {
+        return ShamanStore.at_root(resolved)
+    }
+    // Otherwise anchor relative paths to cwd (via `Fs.resolve(".")`) and normalize.
+    let abs_path = if expanded.starts_with("/") {
+        expanded
+    } else {
+        let cwd = try {
+            std.sys.Fs.resolve(".")?
+        } catch {
+            err => fail io_err(err),
+        }
+        std.path.join(cwd, expanded)
+    }
+    ShamanStore.at_root(abs_path)
+}
+
+priv fn create_once(path: str, text: str) needs { std.sys.Fs } fails { ShamanError } {
+    let opened = try std.sys.Fs.open(path, .CreateNew)
+    match opened {
+        .Ok(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            try {
+                std.sys.Fs.write_all(fd, text)?
+            } catch {
+                err => fail io_err(err),
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .Exists) {
+                fail io_err(e)
+            }
+        }
+    }
+}
+
+priv fn check_dates(since: Option<std.time.Date>, until: Option<std.time.Date>) fails { ShamanError } {
+    if since is .Some(s) && until is .Some(u) {
+        if std.time.days_from_civil(s) > std.time.days_from_civil(u) {
+            fail ShamanError.new("The start date must be on or before the end date.")
+        }
+    }
+}
+
+/// Parse an RFC 3339 / ISO 8601 timestamp with explicit UTC offset; naive or invalid returns None.
+pub fn parse_updated_at(value: str) -> Option<std.time.Timestamp> {
+    if value.is_empty() { return .None }
+    match (try std.time.parse_rfc3339(value)) {
+        .Ok(ts) => .Some(ts),
+        .Err(_) => .None,
+    }
+}
+
+/// Create vault directories and any missing starter files without overwriting existing files.
+pub fn ShamanStore.init_vault(store: ShamanStore) needs { std.sys.Fs } fails { ShamanError } {
+    let dirs = ["raw", "objective", "headspace"]
+    for name in dirs {
+        let dir_path = vault_path(store.root, name)?
+        try {
+            std.sys.Fs.make_dir_all(dir_path)?
+        } catch {
+            err => fail io_err(err),
+        }
+    }
+    for tf in TIMEFRAMES {
+        let path = vault_path(store.root, "headspace/${tf.as_str()}.md")?
+        create_once(path, headspace_template(tf, .None, .None))?
+    }
+    let gitignore_path = vault_path(store.root, ".gitignore")?
+    let gitignore_body = "${CACHE_FILES[0]}\n${CACHE_FILES[1]}\n${CACHE_FILES[2]}\n${CACHE_FILES[3]}\n"
+    create_once(gitignore_path, gitignore_body)?
+}
+
+/// Append original text verbatim to its UTC daily log file and return its full path.
+pub fn ShamanStore.log_raw(
+    store: ShamanStore,
+    text: str,
+    now: Option<std.time.Timestamp>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ShamanError } {
+    if text.trim_view().is_empty() {
+        fail ShamanError.new("The raw entry must contain text.")
+    }
+    let current = match now {
+        .Some(ts) => ts,
+        .None => std.sys.Clock.wall(),
+    }
+    let day = std.time.format_date(std.time.utc(current).date)
+    let path = vault_path(store.root, "raw/$day.md")?
+    if (try std.path.parent(path)) is .Ok(parent_dir) {
+        try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+        } catch {
+            err => fail io_err(err),
+        }
+    }
+    let entry = "\n## ${format_timestamp(current)}\n\n$text\n"
+    let fd = try {
+        std.sys.Fs.open(path, .Append)?
+    } catch {
+        err => fail io_err(err),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, entry)?
+    } catch {
+        err => fail io_err(err),
+    }
+    path
+}
+
+/// Append original text verbatim and return its vault-relative POSIX path (`raw/YYYY-MM-DD.md`).
+pub fn ShamanStore.log_raw_rel(
+    store: ShamanStore,
+    text: str,
+    now: Option<std.time.Timestamp>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ShamanError } {
+    let full = store.log_raw(text, now)?
+    let norm_root = std.path.normalize(store.root)
+    let rel = std.path.relative(norm_root, std.path.normalize(full))
+    rel.replace("\\", "/")
+}
+
+priv fn store_database(store: ShamanStore) -> str needs { std.sys.Fs } fails { ShamanError } {
+    for name in CACHE_FILES {
+        let _ = vault_path(store.root, name)?
+    }
+    std.path.join(store.root, CACHE_FILES[0])
+}
+
+/// Update the disposable FTS5 index from the current vault file pairs.
+pub fn ShamanStore.sync_index(store: ShamanStore) -> IndexStats needs { std.sys.Fs } fails { ShamanError } {
+    let db_path = store_database(store)?
+    let pairs = scan_pairs(store.root)?
+    index_sync(db_path, pairs.view_of())?
+}
+
+/// Return ranked BM25 hits from the selected columns within the inclusive date range.
+pub fn ShamanStore.search_raw(
+    store: ShamanStore,
+    query: str,
+    limit: i64,
+    since: Option<std.time.Date>,
+    until: Option<std.time.Date>,
+    scope: SearchScope,
+) -> Vec<SearchHit> needs { std.sys.Fs } fails { ShamanError } {
+    check_dates(since, until)?
+    if limit < 1 {
+        fail ShamanError.new("The search limit must be positive.")
+    }
+    let _ = store.sync_index()?
+    let db_path = store_database(store)?
+    index_search(db_path, query, scope, since, until, limit.to_u64())?
+}
+
+/// List raw notes by descending source date with objective freshness.
+pub fn ShamanStore.list_raw(
+    store: ShamanStore,
+    since: Option<std.time.Date>,
+    until: Option<std.time.Date>,
+) -> Vec<RawEntry> needs { std.sys.Fs } fails { ShamanError } {
+    check_dates(since, until)?
+    let pairs = scan_pairs(store.root)?
+    let entries: Vec<RawEntry> = []
+    for pair in move pairs {
+        let d_ord = std.time.days_from_civil(pair.entry.doc_date)
+        let ok_since = match since {
+            .Some(s) => std.time.days_from_civil(s) <= d_ord,
+            .None => true,
+        }
+        let ok_until = match until {
+            .Some(u) => d_ord <= std.time.days_from_civil(u),
+            .None => true,
+        }
+        if ok_since && ok_until {
+            entries.push(pair.entry)
+        }
+    }
+    entries.sort_by { a, b =>
+        let ad = std.time.days_from_civil(a.doc_date)
+        let bd = std.time.days_from_civil(b.doc_date)
+        if ad > bd {
+            .Less
+        } else if ad < bd {
+            .Greater
+        } else {
+            a.raw_path.cmp(b.raw_path)
+        }
+    }
+    entries
+}
+
+/// Read a complete raw file and, when requested, its linked objective description.
+pub fn ShamanStore.read_raw(
+    store: ShamanStore,
+    target: str,
+    include_objective: bool,
+) -> RawDocument needs { std.sys.Fs } fails { ShamanError } {
+    let path = raw_target(store.root, target)?
+    let pair = file_pair(store.root, path, include_objective)?
+    pair.document()?
+}
+
+priv fn read_layer(
+    store: ShamanStore,
+    timeframe: Timeframe,
+    now: std.time.Timestamp,
+) -> HeadspaceLayer needs { std.sys.Fs } fails { ShamanError } {
+    let path = vault_path(store.root, "headspace/${timeframe.as_str()}.md")?
+    let text = if (try std.sys.Fs.lstat(path)).is_ok() {
+        read_text_verbatim(path)?
+    } else {
+        headspace_template(timeframe, .None, .None)
+    }
+    let (fields, _) = split_frontmatter(text)
+    let updated_raw = match fields.get_view("updated_at") {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+    let updated = parse_updated_at(updated_raw)
+    let covers: Option<str> = match fields.get_view("covers") {
+        .Some(v) => {
+            if v.is_empty() || v == "null" { .None } else { .Some(v.to_owned()) }
+        }
+        .None => .None,
+    }
+    let window = timeframe.window_days()
+    let window_ns = window.to_i64() * NS_PER_DAY
+    let stale = match updated {
+        .None => true,
+        .Some(ts) => (now.ns - ts.ns) > window_ns,
+    }
+    HeadspaceLayer {
+        timeframe,
+        window_days: window,
+        updated_at: updated,
+        covers,
+        stale,
+        text,
+    }
+}
+
+/// Read the six summaries from longest to shortest and flag stale layers.
+pub fn ShamanStore.get_headspace(
+    store: ShamanStore,
+    now: Option<std.time.Timestamp>,
+) -> Vec<HeadspaceLayer> needs { std.sys.Fs, std.sys.Clock } fails { ShamanError } {
+    let current = match now {
+        .Some(ts) => ts,
+        .None => std.sys.Clock.wall(),
+    }
+    let layers: Vec<HeadspaceLayer> = Vec.with_capacity(6)
+    for tf in TIMEFRAMES {
+        layers.push(read_layer(store, tf, current)?)
+    }
+    layers
+}
+
+/// Render the six summaries with their precedence rules and staleness notices.
+pub fn ShamanStore.format_context(
+    store: ShamanStore,
+    now: Option<std.time.Timestamp>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ShamanError } {
+    let layers = store.get_headspace(now)?
+    let parts: Vec<str> = Vec.with_capacity(7)
+    parts.push(PRECEDENCE.clone())
+    for layer in move layers {
+        parts.push(format_layer(layer))
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// Build a plain-language rewrite prompt for one raw file.
+pub fn ShamanStore.prepare_objective(
+    store: ShamanStore,
+    target: str,
+    now: Option<std.time.Timestamp>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ShamanError } {
+    let doc = store.read_raw(target, true)?
+    let current = match now {
+        .Some(ts) => ts,
+        .None => std.sys.Clock.wall(),
+    }
+    build_objective_prompt(doc, current)
+}
+
+priv fn window_evidence(
+    store: ShamanStore,
+    start: std.time.Date,
+    end: std.time.Date,
+    digest: bool,
+) -> str needs { std.sys.Fs } fails { ShamanError } {
+    let entries = store.list_raw(.Some(start), .Some(end))?
+    // Chronological order: doc_date ASC, raw_path ASC.
+    entries.sort_by { a, b =>
+        let ad = std.time.days_from_civil(a.doc_date)
+        let bd = std.time.days_from_civil(b.doc_date)
+        if ad < bd {
+            .Less
+        } else if ad > bd {
+            .Greater
+        } else {
+            a.raw_path.cmp(b.raw_path)
+        }
+    }
+    let sections: Vec<str> = []
+    for entry in move entries {
+        let doc = store.read_raw(entry.raw_path, true)?
+        let raw_text = if digest { activity_excerpt(doc.raw_text) } else { doc.raw_text }
+        let sec = std.bytes.Bytes.with_capacity(raw_text.len() + 128)
+        sec.push_str("#### ${std.time.format_date(doc.doc_date)} | ${doc.raw_path}\n")
+        sec.push_str(raw_text)
+        if doc.objective_text is .Some(obj_raw) {
+            let obj_text = if digest { activity_excerpt(obj_raw) } else { obj_raw }
+            let obj_path = doc.objective_path ?? ""
+            sec.push_str("\n\n$obj_path\n")
+            sec.push_str(obj_text)
+        }
+        sections.push(sec.to_str() ?? "")
+    }
+    if sections.is_empty() {
+        "(no raw entries in this window)"
+    } else {
+        std.text.join(sections, "\n\n")
+    }
+}
+
+/// Build a summary prompt with explicit history text (hermetic, requires no subprocesses).
+pub fn ShamanStore.prepare_rollup_with_history(
+    store: ShamanStore,
+    timeframe: Timeframe,
+    now: Option<std.time.Timestamp>,
+    history_text: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { ShamanError } {
+    let current = match now {
+        .Some(ts) => ts,
+        .None => std.sys.Clock.wall(),
+    }
+    let target = read_layer(store, timeframe, current)?
+    let end_date = std.time.utc(current).date
+    let start = std.time.add_days(end_date, -((target.window_days - 1).to_i64()))
+    let parent: Option<HeadspaceLayer> = match timeframe.parent() {
+        .Some(p_tf) => .Some(read_layer(store, p_tf, current)?),
+        .None => .None,
+    }
+    let evidence = match timeframe.child() {
+        .None => {
+            let body = window_evidence(store, start, end_date, false)?
+            "### Raw and objective files\n$body"
+        }
+        .Some(child_tf) => {
+            let child_layer = read_layer(store, child_tf, current)?
+            let digest = window_evidence(store, start, end_date, true)?
+            "### Current child timeframe\n${format_layer(child_layer)}\n\n### Child history within the window\n$history_text\n\n### Activity digest by source date\n$digest"
+        }
+    }
+    build_rollup_prompt(target, parent, evidence, start, current)
+}
+
+/// Build a summary prompt with dated evidence and Git child history for the complete sliding window.
+pub fn ShamanStore.prepare_rollup(
+    store: ShamanStore,
+    timeframe: Timeframe,
+    now: Option<std.time.Timestamp>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { ShamanError } {
+    let current = match now {
+        .Some(ts) => ts,
+        .None => std.sys.Clock.wall(),
+    }
+    let end_date = std.time.utc(current).date
+    let start = std.time.add_days(end_date, -((timeframe.window_days() - 1).to_i64()))
+    let history = match timeframe.child() {
+        .Some(child_tf) => child_history(store.root, child_tf, start, current),
+        .None => "",
+    }
+    store.prepare_rollup_with_history(timeframe, .Some(current), history)?
+}

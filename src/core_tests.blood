@@ -1,0 +1,513 @@
+namespace shaman
+
+priv fn ts_utc(iso: str) -> std.time.Timestamp {
+    std.time.parse_rfc3339(iso) ?? std.time.Timestamp { ns: 0 }
+}
+
+priv fn write_vault_bytes(store: ShamanStore, rel: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.path.join(store.root, rel)
+    if (try std.path.parent(target)) is .Ok(parent_dir) {
+        std.sys.Fs.make_dir_all(parent_dir)?
+    }
+    let v: Vec<u8> = []
+    for b in data { v.push(b) }
+    std.sys.Fs.write(target, v)?
+}
+
+priv fn write_vault_text(store: ShamanStore, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.path.join(store.root, rel)
+    if (try std.path.parent(target)) is .Ok(parent_dir) {
+        std.sys.Fs.make_dir_all(parent_dir)?
+    }
+    std.sys.write_text(target, text)?
+}
+
+priv fn init_mem_vault() -> ShamanStore needs { std.sys.Fs } fails { ShamanError } {
+    let store = ShamanStore.at_root("/vault")
+    store.init_vault()?
+    store
+}
+
+test "hermetic: init preserves existing files and creates all templates" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        let keep_paths = ["raw/import.md", "objective/import.md", "headspace/weekly.md", ".gitignore"]
+        for p in keep_paths {
+            write_vault_text(store, p, "keep me")?
+        }
+        store.init_vault()?
+        for p in keep_paths {
+            let full = std.path.join(store.root, p)
+            assert std.sys.Fs.read_text(full)? == "keep me"
+        }
+        let hs_entries = std.sys.Fs.list(std.path.join(store.root, "headspace"))?
+        assert hs_entries.len() == 6
+        let yearly = std.sys.Fs.read_text(std.path.join(store.root, "headspace/yearly.md"))?
+        assert yearly.contains("window_days: 365")
+        assert yearly.contains("## Tensions & Guardrails")
+    }
+}
+
+test "hermetic: log_raw appends verbatim text on UTC date using Clock.Test" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = init_mem_vault()?
+        let now_ts = ts_utc("2026-12-02T12:00:00Z")
+        // Advance Clock.Test to exact UTC timestamp so `now = .None` uses Clock.Test!
+        std.sys.Clock.Test.advance(std.time.nanos(now_ts.ns.to_u64()))
+        assert std.sys.Clock.wall().ns == now_ts.ns
+
+        let original = "Imported note\r\n"
+        write_vault_text(store, "raw/2026-12-02.md", original)?
+
+        // Local offset 2026-12-01T20:00:00-08:00 == 2026-12-02T04:00:00Z.
+        let local_ts = ts_utc("2026-12-01T20:00:00-08:00")
+        let p1 = store.log_raw("  first\r\nline  ", .Some(local_ts))?
+        assert p1 == "/vault/raw/2026-12-02.md"
+        let first = std.sys.Fs.read_text(p1)?
+        assert first.starts_with(original)
+        assert first.contains("2026-12-02T04:00:00Z\n\n  first\r\nline  ")
+
+        // Second log uses Clock.Test directly via `.None`.
+        let p2 = store.log_raw("second", .None)?
+        assert p2 == p1
+        let second = std.sys.Fs.read_text(p2)?
+        assert second.starts_with(first)
+        let tail: view str = second[first.len()..second.len()]
+        assert tail.contains("2026-12-02T12:00:00Z")
+        assert tail.contains("second")
+    }
+}
+
+test "hermetic: blank log leaves raw empty" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = init_mem_vault()?
+        let res = try store.log_raw(" \t\n", .Some(ts_utc("2026-12-02T12:00:00Z")))
+        assert res is .Err(e) && e.message.contains("contain text")
+        assert std.sys.Fs.list("/vault/raw")?.is_empty()
+    }
+}
+
+test "hermetic: objective search returns raw source and strips BOM frontmatter" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        write_vault_text(store, "raw/import/2026-12-01.txt", "I rearranged the deck chairs.")?
+        write_vault_text(
+            store,
+            "objective/import/2026-12-01.txt",
+            "\u{feff}---\r\nsource: privatekey\r\n---\r\nTask avoidance.",
+        )?
+        let hits = store.search_raw("avoid", 5, .None, .None, .Both)?
+        assert hits.len() == 1
+        assert hits[0].raw_path == "raw/import/2026-12-01.txt"
+        assert hits[0].matched_in == .Objective
+        assert (hits[0].objective_path ?? "") == "objective/import/2026-12-01.txt"
+        assert (hits[0].objective_snippet ?? "") == "Task [avoidance]."
+        assert hits[0].raw_snippet.contains("deck chairs")
+
+        let secret_hits = store.search_raw("privatekey", 5, .None, .None, .Both)?
+        assert secret_hits.is_empty()
+    }
+}
+
+test "hermetic: search scopes and literal punctuation-heavy terms" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        write_vault_text(store, "raw/2026-12-02.md", "cache queues")?
+        write_vault_text(store, "objective/2026-12-02.md", "cache")?
+        write_vault_text(store, "raw/2026-12-01.md", "other")?
+        write_vault_text(store, "objective/2026-12-01.md", "cache queue")?
+
+        let query = "\"caches\":(queue*)"
+        let raw_hits = store.search_raw(query, 5, .None, .None, .Raw)?
+        assert raw_hits.len() == 1
+        assert raw_hits[0].matched_in == .Raw
+
+        let obj_hits = store.search_raw(query, 5, .None, .None, .Objective)?
+        assert obj_hits.len() == 1
+        assert obj_hits[0].matched_in == .Objective
+
+        let both_hits = store.search_raw(query, 5, .None, .None, .Both)?
+        assert both_hits.len() == 2
+        let saw_both = false
+        let saw_obj = false
+        for h in both_hits {
+            if h.matched_in == .Both { saw_both = true }
+            if h.matched_in == .Objective { saw_obj = true }
+        }
+        assert saw_both && saw_obj
+
+        assert store.search_raw(":-*()", 5, .None, .None, .Both)?.is_empty()
+        assert store.search_raw("other OR caches", 5, .None, .None, .Both)?.is_empty()
+    }
+}
+
+test "hermetic: date filters include both endpoints and reject inverted range" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        let days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"]
+        for d in days {
+            write_vault_text(store, "raw/$d.md", "match")?
+        }
+        let start = parse_strict_date("2026-12-01")?
+        let end = parse_strict_date("2026-12-02")?
+
+        let listed = store.list_raw(.Some(start), .Some(end))?
+        assert listed.len() == 2
+        assert date_eq(listed[0].doc_date, end)
+        assert date_eq(listed[1].doc_date, start)
+
+        let hits = store.search_raw("match", 5, .Some(start), .Some(end), .Both)?
+        assert hits.len() == 2
+        assert date_eq(hits[0].doc_date, end)
+        assert date_eq(hits[1].doc_date, start)
+
+        let bad = try store.list_raw(.Some(end), .Some(start))
+        assert bad is .Err(e) && e.message.contains("start date")
+    }
+}
+
+test "hermetic: bm25 order and limit" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        write_vault_text(store, "raw/2026-12-01.md", "cache cache cache")?
+        write_vault_text(store, "raw/2026-12-02.md", "cache and many other topics throughout the entry")?
+        let hits = store.search_raw("cache", 5, .None, .None, .Both)?
+        assert hits.len() == 2
+        assert hits[0].raw_path == "raw/2026-12-01.md"
+        assert hits[1].raw_path == "raw/2026-12-02.md"
+        assert hits[0].score < hits[1].score
+
+        let top1 = store.search_raw("cache", 1, .None, .None, .Both)?
+        assert top1.len() == 1
+        assert top1[0].raw_path == hits[0].raw_path
+    }
+}
+
+test "hermetic: incremental sync tracks changes to either file" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        write_vault_text(store, "raw/a.md", "original")?
+        assert store.sync_index()? == IndexStats { added: 1, updated: 0, deleted: 0, unchanged: 0 }
+        assert store.sync_index()? == IndexStats { added: 0, updated: 0, deleted: 0, unchanged: 1 }
+
+        write_vault_text(store, "raw/a.md", "revised note")?
+        assert store.sync_index()?.updated == 1
+        assert store.search_raw("original", 5, .None, .None, .Both)?.is_empty()
+
+        write_vault_text(store, "objective/a.md", "first description")?
+        assert store.sync_index()?.updated == 1
+        assert store.search_raw("first", 5, .None, .None, .Both)?.len() == 1
+
+        write_vault_text(store, "objective/a.md", "replacement")?
+        assert store.search_raw("first", 5, .None, .None, .Both)?.is_empty()
+        assert store.search_raw("replacement", 5, .None, .None, .Both)?.len() == 1
+
+        std.sys.Fs.remove("/vault/objective/a.md")?
+        assert store.search_raw("replacement", 5, .None, .None, .Both)?.is_empty()
+        let rev_hits = store.search_raw("revised", 5, .None, .None, .Both)?
+        assert rev_hits.len() == 1
+        assert rev_hits[0].objective_path is .None
+
+        write_vault_text(store, "objective/a.md", "orphan")?
+        std.sys.Fs.remove("/vault/raw/a.md")?
+        assert store.sync_index()?.deleted == 1
+        assert store.search_raw("revised", 5, .None, .None, .Both)?.is_empty()
+        assert store.search_raw("orphan", 5, .None, .None, .Both)?.is_empty()
+    }
+}
+
+test "hermetic: schema version change rebuilds both columns" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        write_vault_text(store, "raw/a.md", "source")?
+        write_vault_text(store, "objective/a.md", "companion")?
+        let _ = store.sync_index()?
+
+        let db = bsqlite.Database.open_rw("/vault/.shaman_bm25.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DELETE FROM docs_fts WHERE rowid = 1")?
+        let _ = db.exec("PRAGMA user_version = 99")?
+
+        let hits = store.search_raw("source companion", 5, .None, .None, .Both)?
+        assert hits.len() == 1
+        assert hits[0].matched_in == .Both
+    }
+}
+
+test "hermetic: failed sync rolls back and preserves previous index" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        write_vault_text(store, "raw/a.md", "previous")?
+        let st1 = store.sync_index()?
+        assert st1.added == 1
+
+        write_vault_bytes(store, "raw/a.md", [0xffu8])?
+        let bad = try store.sync_index()
+        assert bad is .Err(e) && e.message.contains("Invalid UTF-8")
+
+        // Previous row remains intact in docs_fts and indexed_docs!
+        {
+            let db = bsqlite.Database.open_rw("/vault/.shaman_bm25.db")?
+            defer bsqlite.Database.close(move db)
+            let rows = db.query("SELECT raw_text FROM indexed_docs")?
+            assert rows.len() == 1
+            let prev_val = match rows.cell(0, 0) {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            assert prev_val == "previous"
+        }
+
+        write_vault_text(store, "raw/a.md", "repaired")?
+        // MemFs uses a deterministic mtime counter; bump mtime when replacing with equal byte length (8 == 8).
+        std.sys.Fs.set_times("/vault/raw/a.md", .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+        let hits = store.search_raw("repaired", 5, .None, .None, .Both)?
+        assert hits.len() == 1
+        assert hits[0].raw_path == "raw/a.md"
+    }
+}
+
+test "hermetic: UTC date prefix parsing, invalid prefix fallback, and mtime freshness" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        let day = parse_strict_date("2026-12-02")?
+        let stamp = ts_utc("2026-12-02T12:00:00Z")
+        let earlier = std.time.Timestamp { ns: stamp.ns - 1_000_000_000 }
+
+        write_vault_text(store, "raw/notes/imported.TXT", "note")?
+        write_vault_text(store, "raw/2026-12-01.md", "older")?
+        write_vault_text(store, "raw/2026-02-30-invalid-date.md", "fallback to mtime")?
+        write_vault_text(store, "objective/notes/imported.TXT", "literal note")?
+
+        std.sys.Fs.set_times("/vault/raw/notes/imported.TXT", .Omit, .At { value: stamp })?
+        std.sys.Fs.set_times("/vault/raw/2026-02-30-invalid-date.md", .Omit, .At { value: stamp })?
+        std.sys.Fs.set_times("/vault/objective/notes/imported.TXT", .Omit, .At { value: earlier })?
+
+        let entries = store.list_raw(.None, .None)?
+        assert entries.len() == 3
+        // 2026-12-02: raw/2026-02-30-invalid-date.md (missing), raw/notes/imported.TXT (stale)
+        // 2026-12-01: raw/2026-12-01.md (missing)
+        assert date_eq(entries[0].doc_date, day)
+        assert entries[0].raw_path == "raw/2026-02-30-invalid-date.md"
+        assert entries[0].objective_status == .Missing
+        assert date_eq(entries[1].doc_date, day)
+        assert entries[1].raw_path == "raw/notes/imported.TXT"
+        assert entries[1].objective_status == .Stale
+        assert date_eq(entries[2].doc_date, parse_strict_date("2026-12-01")?)
+        assert entries[2].objective_status == .Missing
+
+        std.sys.Fs.set_times("/vault/objective/notes/imported.TXT", .Omit, .At { value: stamp })?
+        let updated_entries = store.list_raw(.None, .None)?
+        assert updated_entries[1].objective_status == .Current
+    }
+}
+
+test "hermetic: read preserves verbatim text and handles date target lookup" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        let text = "first\r\nsecond \t"
+        write_vault_text(store, "raw/2026-12-02.txt", text)?
+        write_vault_text(store, "objective/2026-12-02.txt", "literal\r\n")?
+
+        let doc = store.read_raw("2026-12-02", true)?
+        assert doc.raw_text == text
+        assert (doc.objective_text ?? "") == "literal\r\n"
+
+        let doc2 = store.read_raw("raw/2026-12-02.txt", true)?
+        assert doc2.raw_path == doc.raw_path
+        assert doc2.raw_text == doc.raw_text
+        assert (doc2.objective_text ?? "") == (doc.objective_text ?? "")
+
+        let doc_no_obj = store.read_raw("2026-12-02.txt", false)?
+        assert doc_no_obj.objective_text is .None
+    }
+}
+
+test "hermetic: vault isolation rejects traversal, absolute paths, and symlinks" {
+    provide { std.sys.MemFs } {
+        let store = init_mem_vault()?
+        write_vault_text(store, "headspace/note.md", "outside")?
+        let bad_targets = ["../headspace/note.md", "raw/../headspace/note.md", "/vault/headspace/note.md"]
+        for t in bad_targets {
+            let res = try store.read_raw(t, true)
+            assert res is .Err(e) && e.message.contains("relative path")
+        }
+
+        // Symlink inside raw/ rejected!
+        std.sys.Fs.symlink("/vault/headspace/note.md", "/vault/raw/link.md")?
+        let link_res = try store.read_raw("link.md", true)
+        assert link_res is .Err(e) && e.message.contains("symbolic link")
+
+        // Symlink inside objective/ rejected!
+        write_vault_text(store, "raw/other.md", "source")?
+        std.sys.Fs.symlink("/vault/headspace/note.md", "/vault/objective/other.md")?
+        let obj_link_res = try store.read_raw("other.md", true)
+        assert obj_link_res is .Err(e) && e.message.contains("symbolic link")
+
+        // Non-.md/.txt rejected!
+        let ext_res = try store.read_raw("notes.json", true)
+        assert ext_res is .Err(e) && e.message.contains(".md or .txt")
+    }
+}
+
+test "hermetic: read-only operations never mutate raw, objective, or headspace" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = init_mem_vault()?
+        let now_ts = ts_utc("2026-12-02T12:00:00Z")
+        std.sys.Clock.Test.advance(std.time.nanos(now_ts.ns.to_u64()))
+
+        let raw_body = "Original verbatim note.\r\nKeep trailing spaces.   "
+        let obj_body = "Plain description."
+        let hs_body = "---\nupdated_at: 2026-12-01T00:00:00Z\ncovers: 2026-11-29..2026-12-01\n---\nSummary."
+        write_vault_text(store, "raw/2026-12-02.md", raw_body)?
+        write_vault_text(store, "objective/2026-12-02.md", obj_body)?
+        write_vault_text(store, "headspace/3day.md", hs_body)?
+
+        let _ = store.list_raw(.None, .None)?
+        let _ = store.read_raw("2026-12-02", true)?
+        let _ = store.get_headspace(.None)?
+        let _ = store.format_context(.None)?
+        let _ = store.prepare_objective("2026-12-02", .None)?
+        let _ = store.prepare_rollup_with_history(.ThreeDay, .None, HISTORY_FALLBACK)?
+
+        assert std.sys.Fs.read_text("/vault/raw/2026-12-02.md")? == raw_body
+        assert std.sys.Fs.read_text("/vault/objective/2026-12-02.md")? == obj_body
+        assert std.sys.Fs.read_text("/vault/headspace/3day.md")? == hs_body
+    }
+}
+
+test "hermetic: headspace marks only expired layers using Clock.Test boundary" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = init_mem_vault()?
+        let now_ts = ts_utc("2026-12-02T12:00:00Z")
+        std.sys.Clock.Test.advance(std.time.nanos(now_ts.ns.to_u64()))
+
+        // 2026-11-25T04:00:00-08:00 == 2026-11-25T12:00:00Z (exactly 7 days before NOW).
+        write_vault_text(
+            store,
+            "headspace/weekly.md",
+            "---\nupdated_at: 2026-11-25T04:00:00-08:00\ncovers: 2026-11-19..2026-11-25\n---\nReport.",
+        )?
+        write_vault_text(store, "headspace/monthly.md", "---\nupdated_at: invalid\n---\n")?
+        std.sys.Fs.remove("/vault/headspace/yearly.md")?
+
+        let layers = store.get_headspace(.None)?
+        assert layers.len() == 6
+        for i in 0..6 {
+            assert layers[i].timeframe == TIMEFRAMES[i]
+        }
+        // Only weekly is not stale at exact 7-day boundary.
+        let fresh_count: u64 = 0
+        for l in layers {
+            if !l.stale {
+                assert l.timeframe == .Weekly
+                fresh_count += 1
+            }
+        }
+        assert fresh_count == 1
+        assert (layers[4].covers ?? "") == "2026-11-19..2026-11-25"
+
+        let ctx = store.format_context(.None)?
+        assert !ctx.contains("headspace/weekly.md [STALE]")
+        assert ctx.contains("3day.md [STALE]")
+        assert ctx.contains("inertia")
+        assert ctx.contains("tensions")
+
+        // Advance Clock.Test by 1 second -> weekly now exceeds 7 days and becomes stale!
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let ctx_after = store.format_context(.None)?
+        assert ctx_after.contains("headspace/weekly.md [STALE]")
+    }
+}
+
+test "hermetic: objective prompt retains verbatim source and neutral rules" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = init_mem_vault()?
+        let note = "I 'cleaned house'.\r\nDetails unknown.  "
+        write_vault_text(store, "raw/a.md", note)?
+        write_vault_text(store, "objective/a.md", "Earlier description")?
+        let prompt = store.prepare_objective("a.md", .Some(ts_utc("2026-12-02T12:00:00Z")))?
+        assert prompt.contains(note)
+        let terms = [
+            "Earlier description",
+            "objective/a.md",
+            "euphemisms",
+            "dysphemisms",
+            "moral judgment",
+            "uncertainty",
+            "## Canonical Terms",
+        ]
+        for term in terms {
+            assert prompt.contains(term)
+        }
+        assert store.read_raw("a.md", true)?.raw_text == note
+    }
+}
+
+test "hermetic: 3day rollup prompt keeps full window text for 3 UTC days" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = init_mem_vault()?
+        let now_ts = ts_utc("2026-12-02T12:00:00Z")
+        let long_note = std.text.repeat("verbatim\r\n", 80)
+        write_vault_text(store, "raw/2026-11-30.md", long_note)?
+        write_vault_text(store, "objective/2026-11-30.md", "linked first day")?
+        write_vault_text(store, "raw/2026-12-02.txt", "final day")?
+        write_vault_text(store, "raw/2026-11-29.md", "outside before")?
+        write_vault_text(store, "raw/2026-12-03.md", "outside after")?
+        write_vault_text(store, "headspace/weekly.md", "Weekly parent")?
+
+        let prompt = store.prepare_rollup_with_history(.ThreeDay, .Some(now_ts), HISTORY_FALLBACK)?
+        assert prompt.contains(long_note)
+        assert prompt.contains("linked first day")
+        assert prompt.contains("final day")
+        assert !prompt.contains("outside before")
+        assert !prompt.contains("outside after")
+        assert prompt.contains("Weekly parent")
+        assert prompt.contains("2026-11-30..2026-12-02")
+    }
+}
+
+test "hermetic: all longer rollups cover earliest day without git" {
+    let now_ts = ts_utc("2026-12-02T12:00:00Z")
+    let day = std.time.utc(now_ts).date
+    let longer = [Timeframe.Weekly, Timeframe.Biweekly, Timeframe.Monthly, Timeframe.Quarterly, Timeframe.Yearly]
+    for tf in longer {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            let store = init_mem_vault()?
+            let days = tf.window_days()
+            let first = std.time.add_days(day, -((days - 1).to_i64()))
+            let before_first = std.time.add_days(first, -1)
+            let first_str = std.time.format_date(first)
+            let before_str = std.time.format_date(before_first)
+            let day_str = std.time.format_date(day)
+
+            let padded = "earliest evidence ${std.text.repeat("padding ", 100)}"
+            write_vault_text(store, "raw/$first_str.md", padded)?
+            write_vault_text(store, "objective/$first_str.md", "literal first event")?
+            write_vault_text(store, "raw/$before_str.md", "outside the window")?
+            write_vault_text(store, "raw/$day_str.md", "latest event")?
+
+            let .Some(child_tf) = tf.child() else { assert false; return }
+            write_vault_text(store, "headspace/${child_tf.as_str()}.md", "child view")?
+            write_vault_text(store, "headspace/${tf.as_str()}.md", "current view")?
+            if tf.parent() is .Some(parent_tf) {
+                write_vault_text(store, "headspace/${parent_tf.as_str()}.md", "parent view")?
+            }
+
+            let prompt = store.prepare_rollup_with_history(tf, .Some(now_ts), HISTORY_FALLBACK)?
+            assert prompt.contains("earliest evidence")
+            let idx_first = prompt.find("literal first event")?
+            let idx_last = prompt.find("latest event")?
+            assert idx_first < idx_last
+            assert !prompt.contains("outside the window")
+            assert !prompt.contains(std.text.repeat("padding ", 80))
+            assert prompt.contains("child view")
+            assert prompt.contains("current view")
+            assert prompt.contains("parent view") == tf.parent().is_some()
+            let req_terms = ["No Git history", "Activity digest", "contested", "fading", "next cycle"]
+            for t in req_terms {
+                assert prompt.contains(t)
+            }
+        }
+    }
+}

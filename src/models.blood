@@ -1,0 +1,201 @@
+namespace shaman
+
+/// Error returned by Shaman vault, index, CLI, and MCP operations.
+pub struct ShamanError {
+    pub message: str
+}
+
+pub fn ShamanError.new(message: str) -> ShamanError {
+    ShamanError { message: message.clone() }
+}
+
+pub fn io_err(err: std.sys.IoError) -> ShamanError {
+    let kind_name = match err.kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid path or argument",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected EOF",
+        .WouldBlock => "would block",
+        .Other { code } => "I/O error ($code)",
+    }
+    if err.path.is_empty() {
+        ShamanError { message: "I/O error: $kind_name" }
+    } else {
+        ShamanError { message: "$kind_name: ${err.path}" }
+    }
+}
+
+/// The six summary timeframes ordered from longest inertia to shortest window.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Timeframe {
+    Yearly
+    Quarterly
+    Monthly
+    Biweekly
+    Weekly
+    ThreeDay
+}
+
+pub const TIMEFRAMES: [Timeframe; 6] = [
+    Timeframe.Yearly,
+    Timeframe.Quarterly,
+    Timeframe.Monthly,
+    Timeframe.Biweekly,
+    Timeframe.Weekly,
+    Timeframe.ThreeDay,
+]
+
+pub fn Timeframe.parse(raw: str) -> Timeframe fails { ShamanError } {
+    match raw {
+        "yearly" => .Yearly,
+        "quarterly" => .Quarterly,
+        "monthly" => .Monthly,
+        "biweekly" => .Biweekly,
+        "weekly" => .Weekly,
+        "3day" => .ThreeDay,
+        _ => fail ShamanError.new("Unknown timeframe: $raw"),
+    }
+}
+
+pub fn Timeframe.as_str(t: Timeframe) -> str {
+    match t {
+        .Yearly => "yearly",
+        .Quarterly => "quarterly",
+        .Monthly => "monthly",
+        .Biweekly => "biweekly",
+        .Weekly => "weekly",
+        .ThreeDay => "3day",
+    }
+}
+
+pub fn Timeframe.window_days(t: Timeframe) -> u64 {
+    match t {
+        .Yearly => 365,
+        .Quarterly => 90,
+        .Monthly => 30,
+        .Biweekly => 14,
+        .Weekly => 7,
+        .ThreeDay => 3,
+    }
+}
+
+pub fn Timeframe.parent(t: Timeframe) -> Option<Timeframe> {
+    match t {
+        .Yearly => .None,
+        .Quarterly => .Some(.Yearly),
+        .Monthly => .Some(.Quarterly),
+        .Biweekly => .Some(.Monthly),
+        .Weekly => .Some(.Biweekly),
+        .ThreeDay => .Some(.Weekly),
+    }
+}
+
+pub fn Timeframe.child(t: Timeframe) -> Option<Timeframe> {
+    match t {
+        .Yearly => .Some(.Quarterly),
+        .Quarterly => .Some(.Monthly),
+        .Monthly => .Some(.Biweekly),
+        .Biweekly => .Some(.Weekly),
+        .Weekly => .Some(.ThreeDay),
+        .ThreeDay => .None,
+    }
+}
+
+/// Which text columns a search query targets or matched in.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SearchScope {
+    Both
+    Raw
+    Objective
+}
+
+pub fn SearchScope.parse(raw: str) -> SearchScope fails { ShamanError } {
+    match raw {
+        "both" => .Both,
+        "raw" => .Raw,
+        "objective" => .Objective,
+        _ => fail ShamanError.new("Use the search scope both, raw, or objective."),
+    }
+}
+
+pub fn SearchScope.as_str(s: SearchScope) -> str {
+    match s {
+        .Both => "both",
+        .Raw => "raw",
+        .Objective => "objective",
+    }
+}
+
+/// Freshness of a raw note's plain-language objective mirror.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ObjectiveStatus {
+    Current
+    Stale
+    Missing
+}
+
+pub fn ObjectiveStatus.as_str(s: ObjectiveStatus) -> str {
+    match s {
+        .Current => "current",
+        .Stale => "stale",
+        .Missing => "missing",
+    }
+}
+
+/// Compare two calendar dates for equality.
+priv fn date_eq(a: std.time.Date, b: std.time.Date) -> bool {
+    std.time.days_from_civil(a) == std.time.days_from_civil(b)
+}
+
+/// Identify a raw file and the state of its plain-language description.
+pub struct RawEntry {
+    pub raw_path: str
+    pub doc_date: std.time.Date
+    pub objective_path: Option<str>
+    pub objective_status: ObjectiveStatus
+}
+
+/// Hold the complete text of a raw file and its optional description.
+pub struct RawDocument {
+    pub raw_path: str
+    pub doc_date: std.time.Date
+    pub raw_text: str
+    pub objective_path: Option<str>
+    pub objective_text: Option<str>
+}
+
+/// Identify the source, matching columns, excerpts, and BM25 score.
+pub struct SearchHit {
+    pub raw_path: str
+    pub doc_date: std.time.Date
+    pub objective_path: Option<str>
+    pub score: f64
+    pub matched_in: SearchScope
+    pub raw_snippet: str
+    pub objective_snippet: Option<str>
+}
+
+/// Count source pairs by the action taken during index synchronization.
+@derive(Copy, Eq, Show)
+pub struct IndexStats {
+    pub added: u64
+    pub updated: u64
+    pub deleted: u64
+    pub unchanged: u64
+}
+
+/// Hold one time window, its update information, and its Markdown text.
+pub struct HeadspaceLayer {
+    pub timeframe: Timeframe
+    pub window_days: u64
+    pub updated_at: Option<std.time.Timestamp>
+    pub covers: Option<str>
+    pub stale: bool
+    pub text: str
+}

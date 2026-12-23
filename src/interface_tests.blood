@@ -1,0 +1,264 @@
+namespace shaman
+
+test "hermetic: CLI vault selection precedence (--dir > SHAMAN_DIR > cwd)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        std.sys.Env.Test.set("SHAMAN_DIR", "/env_vault")
+        let code1 = run_cli(["--dir", "/explicit_vault", "init"])
+        assert code1 == 0
+        assert (try std.sys.Fs.lstat("/explicit_vault/raw")).is_ok()
+        assert !(try std.sys.Fs.lstat("/env_vault")).is_ok()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let code2 = run_cli(["init"])
+        assert code2 == 0
+        assert (try std.sys.Fs.lstat("/env_vault/raw")).is_ok()
+    }
+}
+
+test "hermetic: CLI full command flow (init, log, objective, search, read, list, context, rollup)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let now_ts = ts_utc("2026-12-02T12:00:00Z")
+        std.sys.Clock.Test.advance(std.time.nanos(now_ts.ns.to_u64()))
+        std.sys.Env.Test.set("SHAMAN_DIR", "/cli_vault")
+
+        assert run_cli(["init"]) == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["log", "kept tweaking dotfiles instead of finishing auth"]) == 0
+        let rel_path = std.sys.Stdio.Capture.stdout_text()?.trim()
+        assert rel_path == "raw/2026-12-02.md"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["objective", "2026-12-02"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("dysphemisms")
+
+        std.sys.write_text("/cli_vault/objective/2026-12-02.md", "Task avoidance.")?
+        let raw_stat = std.sys.Fs.lstat("/cli_vault/raw/2026-12-02.md")?
+        std.sys.Fs.set_times("/cli_vault/objective/2026-12-02.md", .Omit, .At { value: raw_stat.modified })?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["search", "avoid", "--scope", "objective", "-n", "1"]) == 0
+        let search_out = std.sys.Stdio.Capture.stdout_text()?
+        assert search_out.contains("raw/2026-12-02.md")
+        assert search_out.contains("matched_in=objective")
+        assert search_out.contains("[avoidance]")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["read", "2026-12-02", "--no-objective"]) == 0
+        let raw_disk = std.sys.Fs.read_text("/cli_vault/raw/2026-12-02.md")?
+        assert std.sys.Stdio.Capture.stdout_text()? == raw_disk
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["read", "2026-12-02"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Task avoidance.")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["list", "--since", "2026-12-02", "--until", "2026-12-02"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("objective=current")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["context"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("yearly.md [STALE]")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["rollup", "3day"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains(raw_disk)
+    }
+}
+
+test "hermetic: CLI invalid inputs exit non-zero with stderr only" {
+    let cases: Vec<Vec<str>> = [
+        ["log", "  "],
+        ["read", "../headspace/weekly.md"],
+        ["search", "x", "-n", "0"],
+        ["list", "--since", "2026-12-02", "--until", "2026-11-30"],
+        ["list", "--since", "bad"],
+        ["search", "q", "--scope", "invalid"],
+        ["rollup", "daily"],
+    ]
+    for argv in cases {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+            std.sys.Env.Test.set("SHAMAN_DIR", "/err_vault")
+            let _ = run_cli(["init"])
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let code = run_cli(argv.view_of())
+            assert code != 0
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            let err_text = std.sys.Stdio.Capture.stderr_text()?
+            assert !err_text.is_empty()
+            assert !err_text.contains("Traceback")
+        }
+    }
+}
+
+test "hermetic: MCP stdio JSON-RPC server exposes all 7 tools and headspace resource" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test } {
+        let now_ts = ts_utc("2026-12-02T12:00:00Z")
+        std.sys.Clock.Test.advance(std.time.nanos(now_ts.ns.to_u64()))
+        let store = init_mem_vault()?
+
+        // Feed a complete MCP session over Stdio.Capture!
+        let reqs = std.bytes.Bytes.new()
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\",\"params\":{}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"get_headspace\",\"arguments\":{}}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"shaman://headspace\"}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"log_raw\",\"arguments\":{\"text\":\"changed dotfiles\"}}}\n")
+        reqs.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"read_raw\",\"arguments\":{\"target\":\"../outside.md\"}}}\n")
+        std.sys.Stdio.Capture.feed_text(reqs.to_str()?)
+
+        serve_mcp_stdio(store)?
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines: Vec<str> = []
+        for l in out.lines() {
+            if !l.is_empty() { lines.push(l.clone()) }
+        }
+        // 7 requests + 1 notification -> exactly 7 response lines!
+        assert lines.len() == 7
+
+        // 1. initialize
+        assert lines[0].contains("\"protocolVersion\":\"2025-03-26\"")
+        assert lines[0].contains("\"name\":\"Shaman\"")
+
+        // 2. tools/list contains all 7 tools
+        let tool_names = [
+            "get_headspace",
+            "search_raw",
+            "list_raw",
+            "read_raw",
+            "log_raw",
+            "prepare_objective",
+            "prepare_rollup",
+        ]
+        for tn in tool_names {
+            assert lines[1].contains("\"$tn\"")
+        }
+
+        // 3. resources/list contains shaman://headspace
+        assert lines[2].contains("shaman://headspace")
+        assert lines[2].contains("text/markdown")
+
+        // 4 & 5. get_headspace and resources/read both include yearly.md [STALE]
+        assert lines[3].contains("yearly.md [STALE]")
+        assert lines[4].contains("yearly.md [STALE]")
+
+        // 6. log_raw returns raw/2026-12-02.md
+        assert lines[5].contains("raw/2026-12-02.md")
+
+        // 7. read_raw traversal returns isError: true
+        assert lines[6].contains("\"isError\":true")
+
+        // Now add an objective mirror and test list_raw, search_raw, read_raw, prepare_objective, prepare_rollup via handle_mcp_payload.
+        write_vault_text(store, "objective/2026-12-02.md", "Task avoidance.")?
+        let raw_st = std.sys.Fs.lstat("/vault/raw/2026-12-02.md")?
+        std.sys.Fs.set_times("/vault/objective/2026-12-02.md", .Omit, .At { value: raw_st.modified })?
+
+        let .Some(list_resp) = handle_mcp_payload(store, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"list_raw\",\"arguments\":{}}}") else {
+            assert false; return
+        }
+        assert list_resp.to_str()?.contains("\"objective_status\":\"current\"")
+
+        let .Some(search_resp) = handle_mcp_payload(store, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"search_raw\",\"arguments\":{\"query\":\"avoid\",\"scope\":\"objective\"}}}") else {
+            assert false; return
+        }
+        let search_s = search_resp.to_str()?
+        assert search_s.contains("\"raw_path\":\"raw/2026-12-02.md\"")
+        assert search_s.contains("[avoidance]")
+
+        let .Some(read_resp) = handle_mcp_payload(store, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"read_raw\",\"arguments\":{\"target\":\"raw/2026-12-02.md\"}}}") else {
+            assert false; return
+        }
+        let read_s = read_resp.to_str()?
+        assert read_s.contains("\"objective_text\":\"Task avoidance.\"")
+        assert read_s.contains("changed dotfiles")
+
+        let .Some(obj_resp) = handle_mcp_payload(store, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"prepare_objective\",\"arguments\":{\"target\":\"raw/2026-12-02.md\"}}}") else {
+            assert false; return
+        }
+        assert obj_resp.to_str()?.contains("dysphemisms")
+
+        let .Some(roll_resp) = handle_mcp_payload(store, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"prepare_rollup\",\"arguments\":{\"timeframe\":\"3day\"}}}") else {
+            assert false; return
+        }
+        assert roll_resp.to_str()?.contains("Task avoidance.")
+    }
+}
+
+priv fn run_git_fixture(binary: str, repo_dir: str, stamp: str, args: [str]) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(binary)
+    std.sys.in_dir(mut cmd, repo_dir)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.name=Shaman Test")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "user.email=test@example.invalid")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "commit.gpgSign=false")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.hooksPath=/dev/null")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let env_list: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k != "GIT_AUTHOR_DATE" && k != "GIT_COMMITTER_DATE" {
+            env_list.push("$k=$v")
+        }
+    }
+    env_list.push("GIT_AUTHOR_DATE=$stamp")
+    env_list.push("GIT_COMMITTER_DATE=$stamp")
+    cmd.env = .Some(move env_list)
+    let out = std.sys.run_bytes(cmd, 0)?
+    assert out.status is .Code { code: 0 }
+}
+
+test "integration: git history reads committed child versions in a nested vault" {
+    provide { std.sys.Host } {
+        let .Some(git_bin) = std.sys.which("git", .BinaryOnly) else {
+            assert false
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("shaman-git-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let vault_path_str = tmp.join("nested/vault")?
+        let store = ShamanStore.open(vault_path_str)?
+        store.init_vault()?
+
+        run_git_fixture(git_bin, tmp.path(), "2026-12-01T12:00:00Z", ["init"])?
+        let child_full = std.path.join(store.root, "headspace/3day.md")
+        let child_rel = "nested/vault/headspace/3day.md"
+
+        let commits: [(str, str); 4] = [
+            ("2026-12-01T12:00:00Z", "expired version"),
+            ("2026-12-02T12:00:00Z", "first version"),
+            ("2026-12-06T12:00:00Z", "later version"),
+            ("2026-12-09T12:00:00Z", "future version"),
+        ]
+        for (stamp, body) in commits {
+            std.sys.write_text(child_full, body)?
+            run_git_fixture(git_bin, tmp.path(), stamp, ["add", "--", child_rel.clone()])?
+            run_git_fixture(git_bin, tmp.path(), stamp, ["commit", "-m", body.clone()])?
+        }
+        std.sys.write_text(child_full, "uncommitted view")?
+
+        let prompt = store.prepare_rollup(.Weekly, .Some(ts_utc("2026-12-08T12:00:00Z")))?
+        assert prompt.contains("first version")
+        assert prompt.contains("later version")
+        assert prompt.find("first version")? < prompt.find("later version")?
+        assert prompt.contains("uncommitted view")
+        assert !prompt.contains("expired version")
+        assert !prompt.contains("future version")
+    }
+}
+
+test "score formatting matches Python 6g format" {
+    assert format_score_6g(0.0) == "0"
+    assert format_score_6g(-1.0e-6) == "-1e-06"
+    assert format_score_6g(-1.5) == "-1.5"
+    assert format_score_6g(-0.123456) == "-0.123456"
+    assert format_score_6g(-12.34567) == "-12.3457"
+}

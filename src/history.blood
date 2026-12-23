@@ -1,0 +1,80 @@
+namespace shaman
+
+pub const HISTORY_FALLBACK: str = "No Git history is available. Use the current child file and the activity digest."
+
+priv fn run_git(binary: str, root: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, root)
+    std.sys.arg(mut cmd, "--no-pager")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = match (try std.sys.run_bytes(cmd, 0)) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return .None
+    }
+    match (try std.text.from_utf8_slice(out.stdout.view_of())) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// Read committed child headspace files in chronological order within the target window.
+pub fn child_history(
+    root: str,
+    child: Timeframe,
+    start: std.time.Date,
+    now: std.time.Timestamp,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(binary) = std.sys.which("git", .BinaryOnly) else {
+        return HISTORY_FALLBACK
+    }
+    let path = "headspace/${child.as_str()}.md"
+    let since_iso = "${std.time.format_date(start)}T00:00:00+00:00"
+    let until_iso = format_timestamp(now)
+    let log_args = [
+        "log",
+        "--reverse",
+        "--format=%H%x09%cI",
+        "--no-renames",
+        "--diff-filter=AMT",
+        "--since-as-filter=$since_iso",
+        "--until=$until_iso",
+        "--",
+        path.clone(),
+    ]
+    let .Some(revisions) = run_git(binary, root, log_args) else {
+        return HISTORY_FALLBACK
+    }
+    let versions: Vec<str> = []
+    for line in revisions.lines() {
+        if line.is_empty() { continue }
+        let tab = line.len()
+        for i in 0..line.len() {
+            if line.byte(i) == '\t' {
+                tab = i
+                break
+            }
+        }
+        if tab >= line.len() { continue }
+        let commit_view: view str = line[0..tab]
+        let committed_at_view: view str = line[(tab + 1)..line.len()]
+        let commit = commit_view.to_owned()
+        let committed_at = committed_at_view.to_owned()
+        let spec = "${commit}:./${path}"
+        if run_git(binary, root, ["show", spec]) is .Some(body) {
+            let short_len = if commit.len() < 12 { commit.len() } else { 12 }
+            let short_view: view str = commit[0..short_len]
+            versions.push("#### $committed_at ($short_view)\n$body")
+        }
+    }
+    if versions.is_empty() {
+        HISTORY_FALLBACK
+    } else {
+        std.text.join(versions, "\n\n")
+    }
+}

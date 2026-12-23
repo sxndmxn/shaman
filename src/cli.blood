@@ -1,0 +1,371 @@
+namespace shaman
+
+priv const USAGE: str = """
+usage: shaman [--dir PATH] <command> [args]
+
+Search and summarize a local memory vault.
+
+options:
+  --dir PATH           Vault directory (default: SHAMAN_DIR or current directory)
+  -h, --help           Show this help message
+
+commands:
+  init                 Create vault directories and summary templates
+  log TEXT             Append a note to the UTC daily file
+  search QUERY         Search original notes and their descriptions
+  list                 List raw files and objective freshness
+  read TARGET          Read a complete raw file
+  context              Show all six summaries
+  objective TARGET     Prepare a plain-language rewrite prompt
+  rollup TIMEFRAME     Prepare a summary prompt for one timeframe
+  mcp                  Start the Model Context Protocol server
+"""
+
+/// Format a floating-point BM25 score with 6 significant digits (matching Python `:.6g`).
+pub fn format_score_6g(val: f64) -> str {
+    if val == 0.0 { return "0" }
+    let neg = val < 0.0
+    let x = if neg { -val } else { val }
+    if x.is_nan() { return "nan" }
+    if x.is_infinite() { return if neg { "-inf" } else { "inf" } }
+
+    // Find base-10 exponent `exp` such that 1.0 <= m < 10.0.
+    let exp: i64 = 0
+    let m = x
+    while m >= 10.0 {
+        m /= 10.0
+        exp += 1
+    }
+    while m < 1.0 {
+        m *= 10.0
+        exp -= 1
+    }
+
+    // Round to 6 significant digits: integer in [100_000, 1_000_000].
+    let scaled = std.f64.round(m * 100_000.0).to_u64()
+    if scaled >= 1_000_000 {
+        scaled = 100_000
+        exp += 1
+    }
+
+    // Extract 6 decimal digits d[0..6].
+    let digits: [u8; 6] = ['0'; 6]
+    let zero: u8 = '0'
+    let tmp = scaled
+    let k: u64 = 6
+    while k > 0 {
+        k -= 1
+        digits[k] = zero + (tmp % 10).to_u8()
+        tmp /= 10
+    }
+    // Trim trailing zeros for significant digits.
+    let sig_len: u64 = 6
+    while sig_len > 1 && digits[sig_len - 1] == '0' {
+        sig_len -= 1
+    }
+
+    let out = std.bytes.Bytes.with_capacity(24)
+    if neg { out.push_byte('-') }
+
+    if exp < -4 || exp >= 6 {
+        // Scientific notation: d0[.d1...]e[+-]NN
+        out.push_byte(digits[0])
+        if sig_len > 1 {
+            out.push_byte('.')
+            for i in 1..sig_len {
+                out.push_byte(digits[i])
+            }
+        }
+        out.push_byte('e')
+        if exp < 0 {
+            out.push_byte('-')
+            let ae = (-exp).to_u64()
+            if ae < 10 { out.push_byte('0') }
+            out.push_u64(ae)
+        } else {
+            out.push_byte('+')
+            let ae = exp.to_u64()
+            if ae < 10 { out.push_byte('0') }
+            out.push_u64(ae)
+        }
+    } else if exp >= 0 {
+        // Fixed notation with integer part of length `exp + 1`.
+        let int_digits = (exp + 1).to_u64()
+        for i in 0..int_digits {
+            if i < sig_len {
+                out.push_byte(digits[i])
+            } else {
+                out.push_byte('0')
+            }
+        }
+        if sig_len > int_digits {
+            out.push_byte('.')
+            for i in int_digits..sig_len {
+                out.push_byte(digits[i])
+            }
+        }
+    } else {
+        // Fixed notation 0.00...digits
+        out.push_str("0.")
+        let zeros = ((-exp) - 1).to_u64()
+        for _ in 0..zeros {
+            out.push_byte('0')
+        }
+        for i in 0..sig_len {
+            out.push_byte(digits[i])
+        }
+    }
+    out.to_str() ?? "0"
+}
+
+priv fn parse_i64_arg(flag: str, raw: str) -> i64 fails { ShamanError } {
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } => fail ShamanError.new("Invalid integer for $flag: $raw"),
+        std.Overflow { .. } => fail ShamanError.new("Integer out of range for $flag: $raw"),
+    }
+}
+
+priv fn take_flag_value(args: [str], mut idx: u64, flag: str) -> str fails { ShamanError } {
+    if idx + 1 >= args.len {
+        fail ShamanError.new("Option $flag requires a value.")
+    }
+    idx += 1
+    args[idx].clone()
+}
+
+priv fn run_search_cmd(store: ShamanStore, args: [str]) -> str needs { std.sys.Fs } fails { ShamanError } {
+    let query_opt: Option<str> = .None
+    let limit: i64 = 5
+    let scope: SearchScope = .Both
+    let since: Option<std.time.Date> = .None
+    let until: Option<std.time.Date> = .None
+
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "-n" || a == "--limit" {
+            let v = take_flag_value(args, mut i, a)?
+            limit = parse_i64_arg(a, v)?
+        } else if a.starts_with("--limit=") {
+            let v: view str = a[8..a.len()]
+            limit = parse_i64_arg("--limit", v.to_owned())?
+        } else if a == "--scope" {
+            let v = take_flag_value(args, mut i, a)?
+            scope = SearchScope.parse(v)?
+        } else if a.starts_with("--scope=") {
+            let v: view str = a[8..a.len()]
+            scope = SearchScope.parse(v.to_owned())?
+        } else if a == "--since" {
+            let v = take_flag_value(args, mut i, a)?
+            since = .Some(parse_strict_date(v)?)
+        } else if a.starts_with("--since=") {
+            let v: view str = a[8..a.len()]
+            since = .Some(parse_strict_date(v.to_owned())?)
+        } else if a == "--until" {
+            let v = take_flag_value(args, mut i, a)?
+            until = .Some(parse_strict_date(v)?)
+        } else if a.starts_with("--until=") {
+            let v: view str = a[8..a.len()]
+            until = .Some(parse_strict_date(v.to_owned())?)
+        } else if a.starts_with("-") && query_opt.is_none() && a != "-" {
+            // Allow negative numbers or query starting with `-` only after `--`; otherwise reject unknown flags.
+            if a == "--" {
+                if i + 1 < args.len {
+                    i += 1
+                    query_opt = .Some(args[i].clone())
+                }
+            } else {
+                fail ShamanError.new("Unknown option for search: $a")
+            }
+        } else if query_opt.is_none() {
+            query_opt = .Some(a.clone())
+        } else {
+            fail ShamanError.new("Unexpected argument for search: $a")
+        }
+        i += 1
+    }
+
+    let .Some(query) = query_opt else {
+        fail ShamanError.new("search requires a QUERY argument.")
+    }
+    let hits = store.search_raw(query, limit, since, until, scope)?
+    if hits.is_empty() {
+        return "No matches.\n"
+    }
+    let lines: Vec<str> = []
+    for hit in move hits {
+        lines.push(
+            "${hit.raw_path}  ${std.time.format_date(hit.doc_date)}  score=${format_score_6g(hit.score)}  matched_in=${hit.matched_in.as_str()}"
+        )
+        lines.push("  raw: ${hit.raw_snippet.trim()}")
+        if hit.objective_snippet is .Some(obj_snip) {
+            let obj_path = hit.objective_path ?? ""
+            lines.push("  $obj_path: ${obj_snip.trim()}")
+        }
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn run_list_cmd(store: ShamanStore, args: [str]) -> str needs { std.sys.Fs } fails { ShamanError } {
+    let since: Option<std.time.Date> = .None
+    let until: Option<std.time.Date> = .None
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--since" {
+            let v = take_flag_value(args, mut i, a)?
+            since = .Some(parse_strict_date(v)?)
+        } else if a.starts_with("--since=") {
+            let v: view str = a[8..a.len()]
+            since = .Some(parse_strict_date(v.to_owned())?)
+        } else if a == "--until" {
+            let v = take_flag_value(args, mut i, a)?
+            until = .Some(parse_strict_date(v)?)
+        } else if a.starts_with("--until=") {
+            let v: view str = a[8..a.len()]
+            until = .Some(parse_strict_date(v.to_owned())?)
+        } else {
+            fail ShamanError.new("Unknown argument for list: $a")
+        }
+        i += 1
+    }
+    let entries = store.list_raw(since, until)?
+    let out = std.bytes.Bytes.new()
+    for entry in move entries {
+        out.push_str("${std.time.format_date(entry.doc_date)}  ${entry.raw_path}  objective=${entry.objective_status.as_str()}\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_read_cmd(store: ShamanStore, args: [str]) -> str needs { std.sys.Fs } fails { ShamanError } {
+    let target_opt: Option<str> = .None
+    let no_objective = false
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--no-objective" {
+            no_objective = true
+        } else if a.starts_with("-") && a != "-" {
+            fail ShamanError.new("Unknown option for read: $a")
+        } else if target_opt.is_none() {
+            target_opt = .Some(a.clone())
+        } else {
+            fail ShamanError.new("Unexpected argument for read: $a")
+        }
+        i += 1
+    }
+    let .Some(target) = target_opt else {
+        fail ShamanError.new("read requires a TARGET argument.")
+    }
+    let doc = store.read_raw(target, !no_objective)?
+    match doc.objective_text {
+        .None => doc.raw_text,
+        .Some(obj_text) => {
+            let obj_path = doc.objective_path ?? ""
+            "${doc.raw_text}\n\n# $obj_path\n\n$obj_text"
+        }
+    }
+}
+
+/// Run the CLI against `argv` (without argv[0]), returning exit code (`0` = ok, `1` = error).
+pub fn run_cli(
+    argv: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let res = try {
+        let dir_opt: Option<str> = .None
+        let i: u64 = 0
+        while i < argv.len {
+            let a = argv[i]
+            if a == "--dir" {
+                dir_opt = .Some(take_flag_value(argv, mut i, "--dir")?)
+            } else if a.starts_with("--dir=") {
+                let v: view str = a[6..a.len()]
+                dir_opt = .Some(v.to_owned())
+            } else if a == "-h" || a == "--help" {
+                try {
+                    std.sys.Stdio.write_out(USAGE)?
+                } catch {
+                    err => fail io_err(err),
+                }
+                return 0u8
+            } else if a.starts_with("-") {
+                fail ShamanError.new("Unknown global option: $a")
+            } else {
+                break
+            }
+            i += 1
+        }
+        if i >= argv.len {
+            fail ShamanError.new("A subcommand is required. Run `shaman --help` for usage.")
+        }
+        let cmd = argv[i]
+        let rest = argv[(i + 1)..argv.len]
+
+        let vault_dir = match dir_opt {
+            .Some(d) => d,
+            .None => std.sys.Env.var_non_empty("SHAMAN_DIR") ?? ".",
+        }
+        let store = ShamanStore.open(vault_dir)?
+
+        let output = match cmd {
+            "init" => {
+                if rest.len > 0 { fail ShamanError.new("init takes no arguments.") }
+                store.init_vault()?
+                "Initialized ${store.root}\n"
+            }
+            "log" => {
+                if rest.len != 1 { fail ShamanError.new("log requires a single TEXT argument.") }
+                let rel = store.log_raw_rel(rest[0], .None)?
+                "$rel\n"
+            }
+            "search" => run_search_cmd(store, rest)?,
+            "list" => run_list_cmd(store, rest)?,
+            "read" => run_read_cmd(store, rest)?,
+            "context" => {
+                if rest.len > 0 { fail ShamanError.new("context takes no arguments.") }
+                "${store.format_context(.None)?}\n"
+            }
+            "objective" => {
+                if rest.len != 1 { fail ShamanError.new("objective requires a single TARGET argument.") }
+                "${store.prepare_objective(rest[0], .None)?}\n"
+            }
+            "rollup" => {
+                if rest.len != 1 { fail ShamanError.new("rollup requires a single TIMEFRAME argument.") }
+                let tf = Timeframe.parse(rest[0])?
+                "${store.prepare_rollup(tf, .None)?}\n"
+            }
+            "mcp" => {
+                if rest.len > 0 { fail ShamanError.new("mcp takes no arguments.") }
+                serve_mcp_stdio(store)?
+                ""
+            }
+            _ => fail ShamanError.new("Unknown command: $cmd"),
+        }
+
+        if !output.is_empty() {
+            try {
+                std.sys.Stdio.write_out(output)?
+            } catch {
+                err => {
+                    if !(err.kind is .BrokenPipe) { fail io_err(err) }
+                }
+            }
+        }
+        0u8
+    }
+    match res {
+        .Ok(code) => code,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("shaman: ${err.message}")
+            1u8
+        }
+    }
+}
+
+/// Binary entry point for `shaman`.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args.view_of())
+}

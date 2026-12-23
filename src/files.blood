@@ -1,0 +1,308 @@
+namespace shaman
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Return true if `s` has exact `YYYY-MM-DD` ASCII shape (10 bytes).
+pub fn is_date_shape(s: str) -> bool {
+    s.len() == 10 &&
+        is_ascii_digit(s.byte(0)) && is_ascii_digit(s.byte(1)) &&
+        is_ascii_digit(s.byte(2)) && is_ascii_digit(s.byte(3)) &&
+        s.byte(4) == '-' &&
+        is_ascii_digit(s.byte(5)) && is_ascii_digit(s.byte(6)) &&
+        s.byte(7) == '-' &&
+        is_ascii_digit(s.byte(8)) && is_ascii_digit(s.byte(9))
+}
+
+/// Parse a strict `YYYY-MM-DD` calendar date.
+pub fn parse_strict_date(s: str) -> std.time.Date fails { ShamanError } {
+    if !is_date_shape(s) {
+        fail ShamanError.new("Use a date in YYYY-MM-DD format.")
+    }
+    try {
+        std.time.parse_date(s)?
+    } catch {
+        std.Malformed { .. } => fail ShamanError.new("Invalid date: $s"),
+    }
+}
+
+priv fn has_raw_extension(path: str) -> bool {
+    let n = path.len()
+    if n >= 3 {
+        let a = path.byte(n - 3)
+        let b = path.byte(n - 2)
+        let c = path.byte(n - 1)
+        if a == '.' && (b == 'm' || b == 'M') && (c == 'd' || c == 'D') {
+            return true
+        }
+    }
+    if n >= 4 {
+        let a = path.byte(n - 4)
+        let b = path.byte(n - 3)
+        let c = path.byte(n - 2)
+        let d = path.byte(n - 1)
+        if a == '.' && (b == 't' || b == 'T') && (c == 'x' || c == 'X') && (d == 't' || d == 'T') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_absolute_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") { return true }
+    p.len() >= 2 && p.byte(1) == ':'
+}
+
+priv fn path_parts(rel: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let n = rel.len()
+    for i in 0..=n {
+        if i == n || rel.byte(i) == '/' || rel.byte(i) == '\\' {
+            if i > start {
+                let seg: view str = rel[start..i]
+                if seg != "." {
+                    parts.push(seg.to_owned())
+                }
+            }
+            start = i + 1
+        }
+    }
+    parts
+}
+
+/// Resolve a vault-relative path without crossing a parent directory or a symbolic link.
+pub fn vault_path(root: str, relative: str) -> str needs { std.sys.Fs } fails { ShamanError } {
+    if is_absolute_path(relative) {
+        fail ShamanError.new("Expected a relative path inside the vault: $relative")
+    }
+    let parts = path_parts(relative)
+    for part in parts {
+        if part == ".." {
+            fail ShamanError.new("Expected a relative path inside the vault: $relative")
+        }
+    }
+    let current = root.clone()
+    for part in parts {
+        current = std.path.join(current, part)
+        let st_res = try std.sys.Fs.lstat(current)
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    fail ShamanError.new("Vault path contains a symbolic link: $current")
+                }
+            }
+            .Err(e) => {
+                if !(e.kind is .NotFound || e.kind is .NotDir) {
+                    fail io_err(e)
+                }
+            }
+        }
+    }
+    current
+}
+
+/// Read UTF-8 text verbatim, preserving original line endings and trailing spaces.
+pub fn read_text_verbatim(path: str) -> str needs { std.sys.Fs } fails { ShamanError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail io_err(std.sys.IoError { kind, path: ep }),
+        std.Malformed { .. } => fail ShamanError.new("Invalid UTF-8 in $path"),
+    }
+}
+
+priv fn path_exists_lstat(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)).is_ok()
+}
+
+priv fn is_regular_file_lstat(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+/// Resolve a raw date, a raw-relative path, or a vault-relative raw path.
+pub fn raw_target(root: str, target: str) -> str needs { std.sys.Fs } fails { ShamanError } {
+    if is_absolute_path(target) {
+        fail ShamanError.new("Expected a relative path inside the vault: $target")
+    }
+    let rel = target.strip_prefix("raw/") ?? target.clone()
+    if is_absolute_path(rel) {
+        fail ShamanError.new("Expected a relative path inside the vault: $target")
+    }
+    if is_date_shape(target) {
+        let _ = parse_strict_date(target)?
+        rel = "${target}.md"
+        let md_path = vault_path(root, "raw/$rel")?
+        if !path_exists_lstat(md_path) {
+            let alt = "${target}.txt"
+            let alt_path = vault_path(root, "raw/$alt")?
+            if is_regular_file_lstat(alt_path) {
+                rel = alt
+            }
+        }
+    }
+    let path = vault_path(root, "raw/$rel")?
+    if !has_raw_extension(rel) {
+        fail ShamanError.new("Expected a .md or .txt raw file: $target")
+    }
+    path
+}
+
+priv fn file_stem(path: str) -> str {
+    let name = match std.path.file_name_view(path) {
+        .Some(v) => v.to_owned(),
+        .None => path.clone(),
+    }
+    let dot = name.len()
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            if i > 0 { dot = i }
+            break
+        }
+    }
+    let s: view str = name[0..dot]
+    s.to_owned()
+}
+
+/// Extract the UTC document date from a valid `YYYY-MM-DD` stem prefix or file mtime.
+pub fn doc_date_for(raw_path: str, modified: std.time.Timestamp) -> std.time.Date {
+    let stem = file_stem(raw_path)
+    if stem.len() >= 10 {
+        let prefix: view str = stem[0..10]
+        let prefix_str = prefix.to_owned()
+        if is_date_shape(prefix_str) {
+            if (try std.time.parse_date(prefix_str)) is .Ok(d) {
+                return d
+            }
+        }
+    }
+    std.time.utc(modified).date
+}
+
+/// Keep file locations and their corresponding index metadata together.
+pub struct FilePair {
+    pub entry: RawEntry
+    pub raw: str
+    pub objective: Option<str>
+    pub raw_mtime_ns: i64
+    pub raw_size: u64
+    pub objective_mtime_ns: Option<i64>
+    pub objective_size: Option<u64>
+}
+
+pub fn FilePair.document(pair: FilePair) -> RawDocument needs { std.sys.Fs } fails { ShamanError } {
+    let raw_text = read_text_verbatim(pair.raw)?
+    let objective_text: Option<str> = match pair.objective {
+        .Some(obj_path) => .Some(read_text_verbatim(obj_path)?),
+        .None => .None,
+    }
+    RawDocument {
+        raw_path: pair.entry.raw_path.clone(),
+        doc_date: pair.entry.doc_date,
+        raw_text,
+        objective_path: pair.entry.objective_path.clone(),
+        objective_text,
+    }
+}
+
+priv fn relative_posix(base: str, full: str) -> str fails { ShamanError } {
+    let norm_base = std.path.normalize(base)
+    let norm_full = std.path.normalize(full)
+    let rel = std.path.relative(norm_base, norm_full)
+    if rel.starts_with("..") || is_absolute_path(rel) {
+        fail ShamanError.new("Path escapes base directory: $full")
+    }
+    rel.replace("\\", "/")
+}
+
+/// Read file metadata without loading document bodies.
+pub fn file_pair(root: str, raw: str, include_objective: bool) -> FilePair needs { std.sys.Fs } fails { ShamanError } {
+    let raw_stat = try {
+        std.sys.Fs.lstat(raw)?
+    } catch {
+        err => fail io_err(err),
+    }
+    if raw_stat.kind is .Symlink {
+        fail ShamanError.new("Vault path contains a symbolic link: $raw")
+    }
+    if !(raw_stat.kind is .File) {
+        fail ShamanError.new("Expected a regular file: $raw")
+    }
+    let raw_dir = std.path.join(root, "raw")
+    let rel_under_raw = relative_posix(raw_dir, raw)?
+    let raw_rel = "raw/$rel_under_raw"
+
+    let objective_full: Option<str> = .None
+    let objective_rel: Option<str> = .None
+    let objective_mtime_ns: Option<i64> = .None
+    let objective_size: Option<u64> = .None
+    let status: ObjectiveStatus = .Missing
+
+    if include_objective {
+        let candidate = vault_path(root, "objective/$rel_under_raw")?
+        match (try std.sys.Fs.lstat(candidate)) {
+            .Ok(obj_stat) => {
+                if obj_stat.kind is .File {
+                    objective_full = .Some(candidate)
+                    objective_rel = .Some("objective/$rel_under_raw")
+                    objective_mtime_ns = .Some(obj_stat.modified.ns)
+                    objective_size = .Some(obj_stat.len)
+                    status = if obj_stat.modified.ns < raw_stat.modified.ns {
+                        .Stale
+                    } else {
+                        .Current
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    let entry = RawEntry {
+        raw_path: raw_rel,
+        doc_date: doc_date_for(raw, raw_stat.modified),
+        objective_path: objective_rel,
+        objective_status: status,
+    }
+    FilePair {
+        entry,
+        raw: raw.clone(),
+        objective: objective_full,
+        raw_mtime_ns: raw_stat.modified.ns,
+        raw_size: raw_stat.len,
+        objective_mtime_ns,
+        objective_size,
+    }
+}
+
+/// Scan regular raw `.md` and `.txt` files and their optional mirrors using `walk`.
+pub fn scan_pairs(root: str) -> Vec<FilePair> needs { std.sys.Fs } fails { ShamanError } {
+    let raw_dir = vault_path(root, "raw")?
+    if !path_exists_lstat(raw_dir) {
+        return []
+    }
+    let opts = walk.Options {
+        roots: [raw_dir],
+        hidden: true,
+        no_ignore: true,
+        gitignore: .Never,
+        max_depth: 0,
+        excludes: [],
+        enter_git: true,
+        sorted: true,
+    }
+    let walker = walk.Walk.new(opts)
+    let pairs: Vec<FilePair> = []
+    while walker.next() is .Some(entry) {
+        if entry.kind is .File && has_raw_extension(entry.name) {
+            pairs.push(file_pair(root, entry.path, true)?)
+        }
+    }
+    pairs
+}

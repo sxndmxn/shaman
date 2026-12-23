@@ -3,18 +3,19 @@
 Shaman keeps original notes in local text files. It searches each note and its optional plain-language description together.
 It also prepares prompts for six summaries that cover different time periods.
 
+This branch (`port/blood`) implements Shaman in native [Blood 0.0.19](https://github.com/anomalyco/blood) using first-party `bsqlite` (SQLite FTS5), `jsonrpc` (MCP stdio), and `walk`, with zero Python runtime dependencies and sub-millisecond CLI startup.
+
 ## Quick start
 
-Run these commands from the repository. The `uv` package manager installs Shaman and its dependencies.
-Shaman requires Python 3.12 or later and SQLite with full-text search (FTS5).
+Build the native binary from the repository root using Blood 0.0.19 (`blood`):
 
 ```sh
-uv sync --group dev
+blood build -o ./shaman
 export SHAMAN_DIR="$HOME/shaman-vault"
-uv run shaman init
-uv run shaman log "Moved the review to Friday."
-uv run shaman search "review"
-uv run shaman list
+./shaman init
+./shaman log "Moved the review to Friday."
+./shaman search "review"
+./shaman list
 ```
 
 Set `--dir PATH` before the command to select a different vault.
@@ -27,19 +28,19 @@ Imported notes can use subdirectories. Shaman reads the source date from a valid
 For other filenames, it uses the UTC file modification date.
 
 ```sh
-uv run shaman read "$(date -u +%F)" --no-objective
-uv run shaman search "review" --scope raw -n 3
-uv run shaman list --since 2026-12-01 --until 2026-12-02
+./shaman read "$(date -u +%F)" --no-objective
+./shaman search "review" --scope raw -n 3
+./shaman list --since 2026-12-01 --until 2026-12-02
 ```
 
-Both date limits include the specified date. A search updates the local index and ranks matches with the BM25 text relevance algorithm.
+Both date limits include the specified date. A search updates the local SQLite FTS5 index (`.shaman_bm25.db`, powered by first-party `bsqlite` with `porter unicode61`) and ranks matches with the BM25 text relevance algorithm.
 Each result identifies its raw file and shows the matching text.
 Shaman rebuilds the index after you remove `.shaman_bm25.db`.
 For a vault with an existing `.gitignore`, add `.shaman_bm25.db*` to exclude the index files.
 
 ## Add a plain-language description
 
-1. Run `uv run shaman objective "$(date -u +%F)"` to print the rewrite prompt for today's note.
+1. Run `./shaman objective "$(date -u +%F)"` to print the rewrite prompt for today's note.
 2. Give the prompt to your chosen model.
 3. Review the response and save it under `objective/` at the same relative path as its source.
 
@@ -50,7 +51,7 @@ The `list` command marks a description as stale when its source file has a later
 
 ## Update a summary
 
-1. Run `uv run shaman rollup 3day` to print a prompt with three UTC dates of source text.
+1. Run `./shaman rollup 3day` to print a prompt with three UTC dates of source text.
 2. Review the model's response and save it as `headspace/3day.md`.
 3. Commit the summary in the vault's Git repository to make this version available to longer summaries.
 4. Repeat the process for the longer periods that you need.
@@ -69,12 +70,23 @@ When Git history is unavailable, the prompt uses the current files and the dated
 The prompt also includes the current summary and its parent, when one exists.
 It requests a summary of up to 600 words with dated evidence for changes and conflicts.
 
-Run `uv run shaman context` to read the six summaries, starting with the longest period.
+Run `./shaman context` to read the six summaries, starting with the longest period.
 A summary becomes stale when its age exceeds its window. A missing or invalid update time also marks it as stale.
 
 ## Connect an agent
 
-Start the Model Context Protocol (MCP) server with `uv run shaman --dir /path/to/vault mcp`.
-Configure the client to run that command from the repository and communicate through standard input and output.
+Start the Model Context Protocol (MCP) server with `./shaman --dir /path/to/vault mcp`.
+Configure the client to run that command and communicate through standard input and output (newline-delimited JSON-RPC 2.0 via first-party `jsonrpc`).
 The `shaman://headspace` resource provides the full summary stack.
 The server also exposes `get_headspace`, `search_raw`, `list_raw`, `read_raw`, `log_raw`, `prepare_objective`, and `prepare_rollup`.
+
+## Development
+
+```sh
+blood check
+blood test
+blood lint src/
+blood build -o ./shaman
+```
+
+Core vault tests run hermetically in memory using Blood's `std.sys.MemFs`, `std.sys.Clock.Test`, `std.sys.Env.Test`, `std.sys.Stdio.Capture`, and `std.sys.Process.Test` providers with zero real-disk fixtures, alongside an integration test for nested Git vault history.

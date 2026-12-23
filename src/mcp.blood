@@ -1,0 +1,807 @@
+namespace shaman
+
+priv const MCP_PROTOCOL_VERSION: str = "2025-03-26"
+priv const SERVER_NAME: str = "Shaman"
+priv const SERVER_VERSION: str = "0.1.0"
+priv const HEADSPACE_URI: str = "shaman://headspace"
+
+priv fn write_raw_entry_json(mut w: std.json.Writer, entry: RawEntry) {
+    w.object { w =>
+        w.field_str("raw_path", entry.raw_path)
+        w.field_str("doc_date", std.time.format_date(entry.doc_date))
+        match entry.objective_path {
+            .Some(p) => w.field_str("objective_path", p),
+            .None => w.field_null("objective_path"),
+        }
+        w.field_str("objective_status", entry.objective_status.as_str())
+    }
+}
+
+priv fn write_raw_doc_json(mut w: std.json.Writer, doc: RawDocument) {
+    w.object { w =>
+        w.field_str("raw_path", doc.raw_path)
+        w.field_str("doc_date", std.time.format_date(doc.doc_date))
+        w.field_str("raw_text", doc.raw_text)
+        match doc.objective_path {
+            .Some(p) => w.field_str("objective_path", p),
+            .None => w.field_null("objective_path"),
+        }
+        match doc.objective_text {
+            .Some(t) => w.field_str("objective_text", t),
+            .None => w.field_null("objective_text"),
+        }
+    }
+}
+
+priv fn write_search_hit_json(mut w: std.json.Writer, hit: SearchHit) {
+    w.object { w =>
+        w.field_str("raw_path", hit.raw_path)
+        w.field_str("doc_date", std.time.format_date(hit.doc_date))
+        match hit.objective_path {
+            .Some(p) => w.field_str("objective_path", p),
+            .None => w.field_null("objective_path"),
+        }
+        w.field_f64("score", hit.score)
+        w.field_str("matched_in", hit.matched_in.as_str())
+        w.field_str("raw_snippet", hit.raw_snippet)
+        match hit.objective_snippet {
+            .Some(s) => w.field_str("objective_snippet", s),
+            .None => w.field_null("objective_snippet"),
+        }
+    }
+}
+
+priv fn tool_text_result(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_object("_meta") { w =>
+            w.field_object("fastmcp") { w =>
+                w.field_bool("wrap_result", true)
+            }
+        }
+        w.field_array("content") { w =>
+            w.object { w =>
+                w.field_str("type", "text")
+                w.field_str("text", text)
+            }
+        }
+        w.field_object("structuredContent") { w =>
+            w.field_str("result", text)
+        }
+        w.field_bool("isError", false)
+    }
+    w.finish()
+}
+
+priv fn tool_error_result(tool_name: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_array("content") { w =>
+            w.object { w =>
+                w.field_str("type", "text")
+                w.field_str("text", "Error calling tool '$tool_name': $message")
+            }
+        }
+        w.field_bool("isError", true)
+    }
+    w.finish()
+}
+
+priv fn tool_entries_result(entries: [RawEntry]) -> str {
+    let inner = std.json.Writer.new()
+    inner.array { w =>
+        for e in entries {
+            write_raw_entry_json(mut w, e)
+        }
+    }
+    let text = inner.finish()
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_object("_meta") { w =>
+            w.field_object("fastmcp") { w =>
+                w.field_bool("wrap_result", true)
+            }
+        }
+        w.field_array("content") { w =>
+            w.object { w =>
+                w.field_str("type", "text")
+                w.field_str("text", text)
+            }
+        }
+        w.field_object("structuredContent") { w =>
+            w.field_array("result") { w =>
+                for e in entries {
+                    write_raw_entry_json(mut w, e)
+                }
+            }
+        }
+        w.field_bool("isError", false)
+    }
+    w.finish()
+}
+
+priv fn tool_hits_result(hits: [SearchHit]) -> str {
+    let inner = std.json.Writer.new()
+    inner.array { w =>
+        for h in hits {
+            write_search_hit_json(mut w, h)
+        }
+    }
+    let text = inner.finish()
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_object("_meta") { w =>
+            w.field_object("fastmcp") { w =>
+                w.field_bool("wrap_result", true)
+            }
+        }
+        w.field_array("content") { w =>
+            w.object { w =>
+                w.field_str("type", "text")
+                w.field_str("text", text)
+            }
+        }
+        w.field_object("structuredContent") { w =>
+            w.field_array("result") { w =>
+                for h in hits {
+                    write_search_hit_json(mut w, h)
+                }
+            }
+        }
+        w.field_bool("isError", false)
+    }
+    w.finish()
+}
+
+priv fn tool_doc_result(doc: RawDocument) -> str {
+    let inner = std.json.Writer.new()
+    write_raw_doc_json(mut inner, doc)
+    let text = inner.finish()
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_array("content") { w =>
+            w.object { w =>
+                w.field_str("type", "text")
+                w.field_str("text", text)
+            }
+        }
+        w.key("structuredContent")
+        write_raw_doc_json(mut w, doc)
+        w.field_bool("isError", false)
+    }
+    w.finish()
+}
+
+priv fn cursor_opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { ShamanError } {
+    let f = match (try c.field(key)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let kind = try {
+        f.kind()?
+    } catch {
+        std.json.Bad { .. } => fail ShamanError.new("Invalid JSON field: $key"),
+    }
+    if kind is .Null { return .None }
+    let s = try {
+        f.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail ShamanError.new("Expected string for '$key'."),
+    }
+    .Some(s)
+}
+
+priv fn cursor_req_str(c: std.json.Cursor, key: str) -> str fails { ShamanError } {
+    match cursor_opt_str(c, key)? {
+        .Some(s) => s,
+        .None => fail ShamanError.new("Missing required argument: $key"),
+    }
+}
+
+priv fn cursor_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> fails { ShamanError } {
+    let f = match (try c.field(key)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let kind = try {
+        f.kind()?
+    } catch {
+        std.json.Bad { .. } => fail ShamanError.new("Invalid JSON field: $key"),
+    }
+    if kind is .Null { return .None }
+    let n = try {
+        f.as_i64()?
+    } catch {
+        std.json.Bad { .. } => fail ShamanError.new("Expected integer for '$key'."),
+    }
+    .Some(n)
+}
+
+priv fn cursor_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> fails { ShamanError } {
+    let f = match (try c.field(key)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let kind = try {
+        f.kind()?
+    } catch {
+        std.json.Bad { .. } => fail ShamanError.new("Invalid JSON field: $key"),
+    }
+    if kind is .Null { return .None }
+    let b = try {
+        f.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fail ShamanError.new("Expected boolean for '$key'."),
+    }
+    .Some(b)
+}
+
+priv fn cursor_opt_date(c: std.json.Cursor, key: str) -> Option<std.time.Date> fails { ShamanError } {
+    match cursor_opt_str(c, key)? {
+        .Some(s) => .Some(parse_strict_date(s)?),
+        .None => .None,
+    }
+}
+
+priv fn encode_initialize_result(params: Option<str>) -> str {
+    let version = MCP_PROTOCOL_VERSION
+    if params is .Some(p_raw) {
+        let cur = std.json.Cursor.new(p_raw)
+        if (try cur.field("protocolVersion")) is .Ok(v) {
+            if (try v.as_str()) is .Ok(client_ver) {
+                if !client_ver.is_empty() {
+                    version = client_ver
+                }
+            }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_str("protocolVersion", version)
+        w.field_object("capabilities") { w =>
+            w.field_object("resources") { w =>
+                w.field_bool("subscribe", false)
+                w.field_bool("listChanged", false)
+            }
+            w.field_object("tools") { w =>
+                w.field_bool("listChanged", false)
+            }
+        }
+        w.field_object("serverInfo") { w =>
+            w.field_str("name", SERVER_NAME)
+            w.field_str("version", SERVER_VERSION)
+        }
+    }
+    w.finish()
+}
+
+priv fn write_string_output_schema(mut w: std.json.Writer) {
+    w.field_object("outputSchema") { w =>
+        w.field_str("type", "object")
+        w.field_object("properties") { w =>
+            w.field_object("result") { w =>
+                w.field_str("type", "string")
+            }
+        }
+        w.field_array("required") { w => w.str("result") }
+        w.field_bool("x-fastmcp-wrap-result", true)
+    }
+}
+
+priv fn write_nullable_string_schema(mut w: std.json.Writer) {
+    w.field_array("anyOf") { w =>
+        w.object { w => w.field_str("type", "string") }
+        w.object { w => w.field_str("type", "null") }
+    }
+}
+
+priv fn write_nullable_date_schema(mut w: std.json.Writer) {
+    w.field_array("anyOf") { w =>
+        w.object { w =>
+            w.field_str("type", "string")
+            w.field_str("format", "date")
+        }
+        w.object { w => w.field_str("type", "null") }
+    }
+    w.field_null("default")
+}
+
+priv fn encode_tools_list() -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_array("tools") { w =>
+            // 1. get_headspace
+            w.object { w =>
+                w.field_str("name", "get_headspace")
+                w.field_str("description", "Read all six summaries, their precedence rules, and their staleness notices.")
+                w.field_object("inputSchema") { w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { _ => {} }
+                    w.field_bool("additionalProperties", false)
+                }
+                write_string_output_schema(mut w)
+            }
+            // 2. search_raw
+            w.object { w =>
+                w.field_str("name", "search_raw")
+                w.field_str("description", "Return ranked hits from the selected columns within the inclusive date range.")
+                w.field_object("inputSchema") { w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { w =>
+                        w.field_object("query") { w => w.field_str("type", "string") }
+                        w.field_object("limit") { w =>
+                            w.field_str("type", "integer")
+                            w.field_i64("default", 5)
+                        }
+                        w.field_object("since") { w => write_nullable_date_schema(mut w) }
+                        w.field_object("until") { w => write_nullable_date_schema(mut w) }
+                        w.field_object("scope") { w =>
+                            w.field_str("type", "string")
+                            w.field_array("enum") { w =>
+                                w.str("both")
+                                w.str("raw")
+                                w.str("objective")
+                            }
+                            w.field_str("default", "both")
+                        }
+                    }
+                    w.field_array("required") { w => w.str("query") }
+                    w.field_bool("additionalProperties", false)
+                }
+                w.field_object("outputSchema") { w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { w =>
+                        w.field_object("result") { w =>
+                            w.field_str("type", "array")
+                            w.field_object("items") { w =>
+                                w.field_str("type", "object")
+                                w.field_object("properties") { w =>
+                                    w.field_object("raw_path") { w => w.field_str("type", "string") }
+                                    w.field_object("doc_date") { w =>
+                                        w.field_str("type", "string")
+                                        w.field_str("format", "date")
+                                    }
+                                    w.field_object("objective_path") { w => write_nullable_string_schema(mut w) }
+                                    w.field_object("score") { w => w.field_str("type", "number") }
+                                    w.field_object("matched_in") { w =>
+                                        w.field_str("type", "string")
+                                        w.field_array("enum") { w =>
+                                            w.str("both")
+                                            w.str("raw")
+                                            w.str("objective")
+                                        }
+                                    }
+                                    w.field_object("raw_snippet") { w => w.field_str("type", "string") }
+                                    w.field_object("objective_snippet") { w => write_nullable_string_schema(mut w) }
+                                }
+                            }
+                        }
+                    }
+                    w.field_array("required") { w => w.str("result") }
+                    w.field_bool("x-fastmcp-wrap-result", true)
+                }
+            }
+            // 3. list_raw
+            w.object { w =>
+                w.field_str("name", "list_raw")
+                w.field_str("description", "List raw notes by descending source date with objective freshness.")
+                w.field_object("inputSchema") { w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { w =>
+                        w.field_object("since") { w => write_nullable_date_schema(mut w) }
+                        w.field_object("until") { w => write_nullable_date_schema(mut w) }
+                    }
+                    w.field_bool("additionalProperties", false)
+                }
+                w.field_object("outputSchema") { w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { w =>
+                        w.field_object("result") { w =>
+                            w.field_str("type", "array")
+                            w.field_object("items") { w =>
+                                w.field_str("type", "object")
+                                w.field_object("properties") { w =>
+                                    w.field_object("raw_path") { w => w.field_str("type", "string") }
+                                    w.field_object("doc_date") { w =>
+                                        w.field_str("type", "string")
+                                        w.field_str("format", "date")
+                                    }
+                                    w.field_object("objective_path") { w => write_nullable_string_schema(mut w) }
+                                    w.field_object("objective_status") { w =>
+                                        w.field_str("type", "string")
+                                        w.field_array("enum") { w =>
+                                            w.str("current")
+                                            w.str("stale")
+                                            w.str("missing")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    w.field_array("required") { w => w.str("result") }
+                    w.field_bool("x-fastmcp-wrap-result", true)
+                }
+            }
+            // 4. read_raw
+            w.object { w =>
+                w.field_str("name", "read_raw")
+                w.field_str("description", "Read a full raw file and, when requested, its linked description.")
+                w.field_object("inputSchema") { w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { w =>
+                        w.field_object("target") { w => w.field_str("type", "string") }
+                        w.field_object("include_objective") { w =>
+                            w.field_str("type", "boolean")
+                            w.field_bool("default", true)
+                        }
+                    }
+                    w.field_array("required") { w => w.str("target") }
+                    w.field_bool("additionalProperties", false)
+                }
+                w.field_object("outputSchema") { w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { w =>
+                        w.field_object("raw_path") { w => w.field_str("type", "string") }
+                        w.field_object("doc_date") { w =>
+                            w.field_str("type", "string")
+                            w.field_str("format", "date")
+                        }
+                        w.field_object("raw_text") { w => w.field_str("type", "string") }
+                        w.field_object("objective_path") { w => write_nullable_string_schema(mut w) }
+                        w.field_object("objective_text") { w => write_nullable_string_schema(mut w) }
+                    }
+                    w.field_array("required") { w =>
+                        w.str("raw_path")
+                        w.str("doc_date")
+                        w.str("raw_text")
+                        w.str("objective_path")
+                        w.str("objective_text")
+                    }
+                }
+            }
+            // 5. log_raw
+            w.object { w =>
+                w.field_str("name", "log_raw")
+                w.field_str("description", "Append text to the UTC daily log and return its vault-relative path.")
+                w.field_object("inputSchema") { w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { w =>
+                        w.field_object("text") { w => w.field_str("type", "string") }
+                    }
+                    w.field_array("required") { w => w.str("text") }
+                    w.field_bool("additionalProperties", false)
+                }
+                write_string_output_schema(mut w)
+            }
+            // 6. prepare_objective
+            w.object { w =>
+                w.field_str("name", "prepare_objective")
+                w.field_str("description", "Build a plain-language rewrite prompt for one raw file.")
+                w.field_object("inputSchema") { w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { w =>
+                        w.field_object("target") { w => w.field_str("type", "string") }
+                    }
+                    w.field_array("required") { w => w.str("target") }
+                    w.field_bool("additionalProperties", false)
+                }
+                write_string_output_schema(mut w)
+            }
+            // 7. prepare_rollup
+            w.object { w =>
+                w.field_str("name", "prepare_rollup")
+                w.field_str("description", "Build a summary prompt with dated evidence for the selected timeframe.")
+                w.field_object("inputSchema") { w =>
+                    w.field_str("type", "object")
+                    w.field_object("properties") { w =>
+                        w.field_object("timeframe") { w =>
+                            w.field_str("type", "string")
+                            w.field_array("enum") { w =>
+                                for tf in TIMEFRAMES {
+                                    w.str(tf.as_str())
+                                }
+                            }
+                        }
+                    }
+                    w.field_array("required") { w => w.str("timeframe") }
+                    w.field_bool("additionalProperties", false)
+                }
+                write_string_output_schema(mut w)
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn encode_resources_list() -> str {
+    let w = std.json.Writer.new()
+    w.object { w =>
+        w.field_array("resources") { w =>
+            w.object { w =>
+                w.field_str("uri", HEADSPACE_URI)
+                w.field_str("name", "get_headspace")
+                w.field_str("description", "Read all six summaries, their precedence rules, and their staleness notices.")
+                w.field_str("mimeType", "text/markdown")
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn dispatch_tool_call(
+    store: ShamanStore,
+    name: str,
+    args_json: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { ShamanError } {
+    let args = std.json.Cursor.new(args_json)
+    match name {
+        "get_headspace" => {
+            let ctx = store.format_context(.None)?
+            tool_text_result(ctx)
+        }
+        "log_raw" => {
+            let text = cursor_req_str(args, "text")?
+            let rel = store.log_raw_rel(text, .None)?
+            tool_text_result(rel)
+        }
+        "list_raw" => {
+            let since = cursor_opt_date(args, "since")?
+            let until = cursor_opt_date(args, "until")?
+            let entries = store.list_raw(since, until)?
+            tool_entries_result(entries.view_of())
+        }
+        "search_raw" => {
+            let query = cursor_req_str(args, "query")?
+            let limit = cursor_opt_i64(args, "limit")? ?? 5
+            let since = cursor_opt_date(args, "since")?
+            let until = cursor_opt_date(args, "until")?
+            let scope_str = cursor_opt_str(args, "scope")? ?? "both"
+            let scope = SearchScope.parse(scope_str)?
+            let hits = store.search_raw(query, limit, since, until, scope)?
+            tool_hits_result(hits.view_of())
+        }
+        "read_raw" => {
+            let target = cursor_req_str(args, "target")?
+            let include_objective = cursor_opt_bool(args, "include_objective")? ?? true
+            let doc = store.read_raw(target, include_objective)?
+            tool_doc_result(doc)
+        }
+        "prepare_objective" => {
+            let target = cursor_req_str(args, "target")?
+            let prompt = store.prepare_objective(target, .None)?
+            tool_text_result(prompt)
+        }
+        "prepare_rollup" => {
+            let tf_str = cursor_req_str(args, "timeframe")?
+            let tf = Timeframe.parse(tf_str)?
+            let prompt = store.prepare_rollup(tf, .None)?
+            tool_text_result(prompt)
+        }
+        _ => fail ShamanError.new("Unknown tool: $name"),
+    }
+}
+
+priv fn handle_mcp_request(
+    store: ShamanStore,
+    req: jsonrpc.Request,
+) -> jsonrpc.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let id = req.id.clone()
+    match req.method {
+        "initialize" => {
+            let res_json = encode_initialize_result(req.params)
+            jsonrpc.Response.ok_raw(move id, move res_json) ?? jsonrpc.Response.err(req.id.clone(), jsonrpc.RpcError.new(-32603, "Internal error"))
+        }
+        "ping" => {
+            jsonrpc.Response.ok_raw(move id, "{}") ?? jsonrpc.Response.err(req.id.clone(), jsonrpc.RpcError.new(-32603, "Internal error"))
+        }
+        "tools/list" => {
+            let res_json = encode_tools_list()
+            jsonrpc.Response.ok_raw(move id, move res_json) ?? jsonrpc.Response.err(req.id.clone(), jsonrpc.RpcError.new(-32603, "Internal error"))
+        }
+        "resources/list" => {
+            let res_json = encode_resources_list()
+            jsonrpc.Response.ok_raw(move id, move res_json) ?? jsonrpc.Response.err(req.id.clone(), jsonrpc.RpcError.new(-32603, "Internal error"))
+        }
+        "resources/templates/list" => {
+            jsonrpc.Response.ok_raw(move id, "{\"resourceTemplates\":[]}") ?? jsonrpc.Response.err(req.id.clone(), jsonrpc.RpcError.new(-32603, "Internal error"))
+        }
+        "prompts/list" => {
+            jsonrpc.Response.ok_raw(move id, "{\"prompts\":[]}") ?? jsonrpc.Response.err(req.id.clone(), jsonrpc.RpcError.new(-32603, "Internal error"))
+        }
+        "resources/read" => {
+            let p_raw = req.params ?? "{}"
+            let cur = std.json.Cursor.new(p_raw)
+            let uri_res = try cursor_req_str(cur, "uri")
+            match uri_res {
+                .Err(e) => jsonrpc.Response.err(move id, jsonrpc.RpcError.invalid_params(e.message)),
+                .Ok(uri) => {
+                    if uri != HEADSPACE_URI {
+                        return jsonrpc.Response.err(move id, jsonrpc.RpcError.invalid_params("Unknown resource URI: $uri"))
+                    }
+                    match (try store.format_context(.None)) {
+                        .Err(e) => jsonrpc.Response.err(move id, jsonrpc.RpcError.new(-32603, e.message)),
+                        .Ok(text) => {
+                            let w = std.json.Writer.new()
+                            w.object { w =>
+                                w.field_array("contents") { w =>
+                                    w.object { w =>
+                                        w.field_str("uri", HEADSPACE_URI)
+                                        w.field_str("mimeType", "text/markdown")
+                                        w.field_str("text", text)
+                                    }
+                                }
+                            }
+                            let res_json = w.finish()
+                            jsonrpc.Response.ok_raw(move id, move res_json) ?? jsonrpc.Response.err(req.id.clone(), jsonrpc.RpcError.new(-32603, "Internal error"))
+                        }
+                    }
+                }
+            }
+        }
+        "tools/call" => {
+            let p_raw = req.params ?? "{}"
+            let cur = std.json.Cursor.new(p_raw)
+            let name_res = try cursor_req_str(cur, "name")
+            match name_res {
+                .Err(e) => jsonrpc.Response.err(move id, jsonrpc.RpcError.invalid_params(e.message)),
+                .Ok(tool_name) => {
+                    let args_json = match (try cur.field("arguments")) {
+                        .Ok(a_cur) => match (try a_cur.raw()) {
+                            .Ok(raw_b) => std.text.from_utf8_slice(raw_b) ?? "{}",
+                            .Err(_) => "{}",
+                        }
+                        .Err(_) => "{}",
+                    }
+                    let call_json = match (try dispatch_tool_call(store, tool_name, args_json)) {
+                        .Ok(r) => r,
+                        .Err(e) => tool_error_result(tool_name, e.message),
+                    }
+                    jsonrpc.Response.ok_raw(move id, move call_json) ?? jsonrpc.Response.err(req.id.clone(), jsonrpc.RpcError.new(-32603, "Internal error"))
+                }
+            }
+        }
+        _ => jsonrpc.Response.err(move id, jsonrpc.RpcError.method_not_found_name(req.method)),
+    }
+}
+
+/// Handle one JSON-RPC 2.0 line payload and return an optional encoded JSON-RPC response.
+pub fn handle_mcp_payload(
+    store: ShamanStore,
+    payload: [u8],
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let incoming = match (try jsonrpc.parse_incoming_bytes(payload)) {
+        .Ok(inc) => inc,
+        .Err(err) => {
+            let rpc_err = match err.kind {
+                .ParseError => jsonrpc.RpcError.parse_error(),
+                _ => jsonrpc.RpcError.invalid_request(),
+            }
+            let out = std.bytes.Bytes.new()
+            jsonrpc.encode_error_into(jsonrpc.Id.null(), rpc_err, mut out)
+            return .Some(out)
+        }
+    }
+    match move incoming {
+        .Single { item } => match move item {
+            .Notification { .. } => .None,
+            .Invalid { id, error } => {
+                let out = std.bytes.Bytes.new()
+                jsonrpc.encode_error_into(id, error, mut out)
+                .Some(out)
+            }
+            .Request { request } => {
+                let resp = handle_mcp_request(store, request)
+                let out = std.bytes.Bytes.new()
+                if (try jsonrpc.encode_response_into(resp, mut out)).is_ok() {
+                    .Some(out)
+                } else {
+                    .None
+                }
+            }
+        }
+        .Batch { items } => {
+            let responses: Vec<jsonrpc.Response> = []
+            for item in move items {
+                match move item {
+                    .Notification { .. } => {}
+                    .Invalid { id, error } => responses.push(jsonrpc.Response.err(move id, move error)),
+                    .Request { request } => responses.push(handle_mcp_request(store, request)),
+                }
+            }
+            if responses.is_empty() {
+                .None
+            } else {
+                let out = std.bytes.Bytes.new()
+                if (try jsonrpc.encode_response_batch_into(responses.view_of(), mut out)).is_ok() {
+                    .Some(out)
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+}
+
+priv fn trim_ascii_line(line: [u8]) -> [u8] from { line } {
+    let lo: u64 = 0
+    let hi = line.len
+    while lo < hi && (line[lo] == ' ' || line[lo] == '\t' || line[lo] == '\r' || line[lo] == '\n') {
+        lo += 1
+    }
+    while hi > lo && (line[hi - 1] == ' ' || line[hi - 1] == '\t' || line[hi - 1] == '\r' || line[hi - 1] == '\n') {
+        hi -= 1
+    }
+    line[lo..hi]
+}
+
+/// Serve the Model Context Protocol over newline-delimited JSON-RPC on standard I/O.
+pub fn serve_mcp_stdio(
+    store: ShamanStore,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { ShamanError } {
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            err => fail io_err(err),
+        }
+        if n == 0 {
+            // Process any final trailing line without newline.
+            let rem = trim_ascii_line(pending.view_of())
+            if rem.len > 0 {
+                if handle_mcp_payload(store, rem) is .Some(resp) {
+                    resp.push_byte('\n')
+                    try {
+                        std.sys.Stdio.write_out(resp)?
+                    } catch {
+                        err => {
+                            if !(err.kind is .BrokenPipe) { fail io_err(err) }
+                        }
+                    }
+                }
+            }
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        // Drain every complete newline-delimited frame.
+        loop {
+            let bytes = pending.view_of()
+            let nl = bytes.len
+            for i in 0..bytes.len {
+                if bytes[i] == '\n' {
+                    nl = i
+                    break
+                }
+            }
+            if nl >= bytes.len { break }
+            let line = trim_ascii_line(bytes[0..nl])
+            let resp_opt: Option<std.bytes.Bytes> = if line.len > 0 {
+                handle_mcp_payload(store, line)
+            } else {
+                .None
+            }
+            // Shift remaining bytes to the front of `pending`.
+            let rest_len = bytes.len - (nl + 1)
+            let next_buf = std.bytes.Bytes.with_capacity(rest_len)
+            if rest_len > 0 {
+                next_buf.push_bytes(bytes[(nl + 1)..bytes.len])
+            }
+            pending = move next_buf
+
+            if resp_opt is .Some(resp) {
+                resp.push_byte('\n')
+                try {
+                    std.sys.Stdio.write_out(resp)?
+                } catch {
+                    err => {
+                        if err.kind is .BrokenPipe { return }
+                        fail io_err(err)
+                    }
+                }
+            }
+        }
+    }
+}

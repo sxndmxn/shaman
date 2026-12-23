@@ -1,0 +1,551 @@
+namespace shaman
+
+priv const SCHEMA_VERSION: i64 = 1
+priv const BM25_K1: f64 = 1.2
+priv const BM25_B: f64 = 0.75
+priv const SNIPPET_TOKENS: u64 = 24
+
+priv fn db_err(err: bsqlite.Error) -> ShamanError {
+    ShamanError.new("SQLite index error: ${bsqlite.error_text(err)}")
+}
+
+priv struct PrevDoc {
+    rowid: i64
+    doc_date: str
+    raw_mtime_ns: i64
+    raw_size: i64
+    objective_mtime_ns: Option<i64>
+    objective_size: Option<i64>
+}
+
+priv fn read_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { ShamanError } {
+    let st = try {
+        db.prepare("PRAGMA user_version")?
+    } catch {
+        err => fail db_err(err),
+    }
+    let ver: i64 = 0
+    let res = try {
+        if st.step(mut db)? == .Row {
+            ver = st.column(0)?.as_i64() ?? 0
+        }
+    }
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => {}
+        .Failed(e) => fail db_err(e),
+        .WrongOwner(rem) => {
+            bsqlite.internal.release_statement(move rem)
+            fail ShamanError.new("SQLite statement owner mismatch")
+        }
+    }
+    if res is .Err(e) { fail db_err(e) }
+    ver
+}
+
+priv fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { ShamanError } {
+    let version = read_user_version(mut db)?
+    if version == SCHEMA_VERSION {
+        return
+    }
+    try {
+        let _ = db.exec("DROP TABLE IF EXISTS docs_fts")?
+        let _ = db.exec("DROP TABLE IF EXISTS indexed_docs")?
+        let _ = db.exec(
+            "CREATE TABLE indexed_docs (raw_path TEXT PRIMARY KEY, doc_date TEXT NOT NULL, raw_mtime_ns INTEGER NOT NULL, raw_size INTEGER NOT NULL, objective_mtime_ns INTEGER, objective_size INTEGER, raw_text TEXT NOT NULL, objective_text TEXT NOT NULL, raw_tokens INTEGER NOT NULL, objective_tokens INTEGER NOT NULL)"
+        )?
+        let _ = db.exec(
+            "CREATE VIRTUAL TABLE docs_fts USING fts5(raw_body, objective_body, tokenize='porter unicode61')"
+        )?
+        let _ = db.exec("PRAGMA user_version = 1")?
+    } catch {
+        err => fail db_err(err),
+    }
+}
+
+priv fn opt_i64_eq(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn opt_i64_val(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => bsqlite.OwnedVal.Int(n),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn cell_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    match rows.cell(row, col) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+priv struct PendingUpsert {
+    old_rowid: Option<i64>
+    path: str
+    date_str: str
+    raw_mtime_ns: i64
+    raw_size: i64
+    objective_mtime_ns: Option<i64>
+    objective_size: Option<i64>
+    raw_body: str
+    objective_body: str
+    raw_tokens: i64
+    objective_tokens: i64
+}
+
+/// Synchronize the bsqlite FTS5 index with the current vault file pairs in one transaction.
+pub fn index_sync(db_path: str, pairs: [FilePair]) -> IndexStats needs { std.sys.Fs } fails { ShamanError } {
+    let db = try {
+        bsqlite.Database.open_rw(db_path)?
+    } catch {
+        err => fail db_err(err),
+    }
+    defer bsqlite.Database.close(move db)
+
+    let stats = try {
+        db.transaction_immediate { tx =>
+            ensure_schema(mut tx)?
+            let prev_rows = try {
+                tx.query(
+                    "SELECT raw_path, rowid, doc_date, raw_mtime_ns, raw_size, objective_mtime_ns, objective_size FROM indexed_docs"
+                )?
+            } catch {
+                err => fail db_err(err),
+            }
+            let previous: Map<str, PrevDoc> = Map.new()
+            for r in 0..prev_rows.len() {
+                let raw_path = cell_str(prev_rows, r, 0)
+                let doc = PrevDoc {
+                    rowid: cell_i64(prev_rows, r, 1),
+                    doc_date: cell_str(prev_rows, r, 2),
+                    raw_mtime_ns: cell_i64(prev_rows, r, 3),
+                    raw_size: cell_i64(prev_rows, r, 4),
+                    objective_mtime_ns: cell_opt_i64(prev_rows, r, 5),
+                    objective_size: cell_opt_i64(prev_rows, r, 6),
+                }
+                previous.insert(move raw_path, move doc)
+            }
+
+            let added: u64 = 0
+            let updated: u64 = 0
+            let unchanged: u64 = 0
+            let upserts: Vec<PendingUpsert> = []
+
+            // Stage 1: Validate and read all changed files before mutating any database rows.
+            for pair in pairs {
+                let path = pair.entry.raw_path.clone()
+                let date_str = std.time.format_date(pair.entry.doc_date)
+                let raw_size_i64 = pair.raw_size.to_i64()
+                let obj_size_i64: Option<i64> = match pair.objective_size {
+                    .Some(sz) => .Some(sz.to_i64()),
+                    .None => .None,
+                }
+                let old_opt = previous.remove(path)
+                let old_rowid: Option<i64> = match old_opt {
+                    .Some(old) => {
+                        if old.doc_date == date_str &&
+                            old.raw_mtime_ns == pair.raw_mtime_ns &&
+                            old.raw_size == raw_size_i64 &&
+                            opt_i64_eq(old.objective_mtime_ns, pair.objective_mtime_ns) &&
+                            opt_i64_eq(old.objective_size, obj_size_i64)
+                        {
+                            unchanged += 1
+                            continue
+                        }
+                        updated += 1
+                        .Some(old.rowid)
+                    }
+                    .None => {
+                        added += 1
+                        .None
+                    }
+                }
+
+                let raw_body = read_text_verbatim(pair.raw)?
+                let objective_body = match pair.objective {
+                    .Some(obj_path) => {
+                        let full_obj = read_text_verbatim(obj_path)?
+                        let (_, stripped) = split_frontmatter(full_obj)
+                        stripped
+                    }
+                    .None => "",
+                }
+                let raw_tokens = tokenize_spans(raw_body).len().to_i64()
+                let objective_tokens = tokenize_spans(objective_body).len().to_i64()
+
+                upserts.push(PendingUpsert {
+                    old_rowid,
+                    path,
+                    date_str,
+                    raw_mtime_ns: pair.raw_mtime_ns,
+                    raw_size: raw_size_i64,
+                    objective_mtime_ns: pair.objective_mtime_ns,
+                    objective_size: obj_size_i64,
+                    raw_body,
+                    objective_body,
+                    raw_tokens,
+                    objective_tokens,
+                })
+            }
+
+            // Stage 2: Apply all validated upserts and deletions atomically in one transaction.
+            for item in move upserts {
+                if item.old_rowid is .Some(old_rid) {
+                    try {
+                        let _ = tx.exec_params(
+                            "DELETE FROM docs_fts WHERE rowid = ?1",
+                            [bsqlite.OwnedVal.Int(old_rid)],
+                        )?
+                    } catch {
+                        err => fail db_err(err),
+                    }
+                }
+                try {
+                    let _ = tx.exec_params(
+                        "INSERT OR REPLACE INTO indexed_docs (raw_path, doc_date, raw_mtime_ns, raw_size, objective_mtime_ns, objective_size, raw_text, objective_text, raw_tokens, objective_tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        [
+                            bsqlite.OwnedVal.text(item.path),
+                            bsqlite.OwnedVal.text(item.date_str),
+                            bsqlite.OwnedVal.Int(item.raw_mtime_ns),
+                            bsqlite.OwnedVal.Int(item.raw_size),
+                            opt_i64_val(item.objective_mtime_ns),
+                            opt_i64_val(item.objective_size),
+                            bsqlite.OwnedVal.text(item.raw_body),
+                            bsqlite.OwnedVal.text(item.objective_body),
+                            bsqlite.OwnedVal.Int(item.raw_tokens),
+                            bsqlite.OwnedVal.Int(item.objective_tokens),
+                        ],
+                    )?
+                    let rid = tx.last_insert_rowid()
+                    let _ = tx.exec_params(
+                        "INSERT INTO docs_fts (rowid, raw_body, objective_body) VALUES (?1, ?2, ?3)",
+                        [
+                            bsqlite.OwnedVal.Int(rid),
+                            bsqlite.OwnedVal.text(item.raw_body),
+                            bsqlite.OwnedVal.text(item.objective_body),
+                        ],
+                    )?
+                } catch {
+                    err => fail db_err(err),
+                }
+            }
+
+            let removed_ids: Vec<i64> = []
+            previous.for_each { _, old =>
+                removed_ids.push(old.rowid)
+            }
+            for rid in removed_ids {
+                try {
+                    let _ = tx.exec_params("DELETE FROM docs_fts WHERE rowid = ?1", [bsqlite.OwnedVal.Int(rid)])?
+                    let _ = tx.exec_params("DELETE FROM indexed_docs WHERE rowid = ?1", [bsqlite.OwnedVal.Int(rid)])?
+                } catch {
+                    err => fail db_err(err),
+                }
+            }
+
+            IndexStats {
+                added,
+                updated,
+                deleted: removed_ids.len(),
+                unchanged,
+            }
+        }?
+    } catch {
+        ShamanError { message } => fail ShamanError { message },
+        err => fail db_err(err),
+    }
+    stats
+}
+
+priv fn build_match_expr(terms: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..terms.len {
+        if i > 0 { out.push_str(" AND ") }
+        out.push_byte('"')
+        out.push_str(terms[i])
+        out.push_byte('"')
+    }
+    out.to_str() ?? ""
+}
+
+priv fn build_snippet(body: str, spans: [TokenSpan], query_stems: Set<str>) -> (bool, str) {
+    let n_toks = spans.len
+    if n_toks == 0 {
+        return (false, body.clone())
+    }
+    let matched: Vec<bool> = Vec.with_capacity(n_toks)
+    let any_match = false
+    for i in 0..n_toks {
+        let m = query_stems.contains(spans[i].stem)
+        if m { any_match = true }
+        matched.push(m)
+    }
+
+    let win_len = if n_toks < SNIPPET_TOKENS { n_toks } else { SNIPPET_TOKENS }
+    let best_start: u64 = 0
+    if any_match && n_toks > win_len {
+        let best_score: u64 = 0
+        let cur_score: u64 = 0
+        for i in 0..win_len {
+            if matched[i] { cur_score += 1 }
+        }
+        best_score = cur_score
+        best_start = 0
+        for s in 1..=(n_toks - win_len) {
+            if matched[s - 1] { cur_score -= 1 }
+            if matched[s + win_len - 1] { cur_score += 1 }
+            if cur_score > best_score {
+                best_score = cur_score
+                best_start = s
+            }
+        }
+    }
+    let best_end = best_start + win_len
+
+    let slice_lo = if best_start == 0 { 0u64 } else { spans[best_start].start }
+    let slice_hi = if best_end == n_toks { body.len() } else { spans[best_end - 1].end }
+
+    let out = std.bytes.Bytes.with_capacity(slice_hi - slice_lo + 32)
+    if best_start > 0 {
+        out.push_str("…")
+    }
+    let cursor = slice_lo
+    for i in best_start..best_end {
+        if matched[i] {
+            if spans[i].start > cursor {
+                let between: view str = body[cursor..spans[i].start]
+                out.push_str(between)
+            }
+            out.push_byte('[')
+            let tok_text: view str = body[spans[i].start..spans[i].end]
+            out.push_str(tok_text)
+            out.push_byte(']')
+            cursor = spans[i].end
+        }
+    }
+    if slice_hi > cursor {
+        let tail: view str = body[cursor..slice_hi]
+        out.push_str(tail)
+    }
+    if best_end < n_toks {
+        out.push_str("…")
+    }
+    (any_match, out.to_str() ?? "")
+}
+
+priv fn count_stem(spans: [TokenSpan], stem: str) -> u64 {
+    let c: u64 = 0
+    for i in 0..spans.len {
+        if spans[i].stem == stem { c += 1 }
+    }
+    c
+}
+
+/// Search quoted terms with Porter stemming, BM25 ranking, column scopes, and snippets.
+pub fn index_search(
+    db_path: str,
+    query: str,
+    scope: SearchScope,
+    since: Option<std.time.Date>,
+    until: Option<std.time.Date>,
+    limit: u64,
+) -> Vec<SearchHit> needs { std.sys.Fs } fails { ShamanError } {
+    let terms = extract_query_terms(query)
+    if terms.is_empty() {
+        return []
+    }
+    let match_expr = build_match_expr(terms.view_of())
+
+    let query_stems_vec: Vec<str> = []
+    let query_stems_set: Set<str> = Set.new()
+    for term in terms {
+        let sp = tokenize_spans(term)
+        for tok in move sp {
+            query_stems_vec.push(tok.stem.clone())
+            let _ = query_stems_set.insert(move tok.stem)
+        }
+    }
+    if query_stems_vec.is_empty() {
+        return []
+    }
+
+    let db = try {
+        bsqlite.Database.open_rw(db_path)?
+    } catch {
+        err => fail db_err(err),
+    }
+    defer bsqlite.Database.close(move db)
+
+    // Corpus statistics for exact SQLite FTS5 BM25 scoring.
+    let corpus_rows = try {
+        db.query("SELECT count(*), coalesce(sum(raw_tokens + objective_tokens), 0) FROM indexed_docs")?
+    } catch {
+        err => fail db_err(err),
+    }
+    let total_docs = cell_i64(corpus_rows, 0, 0).to_f64()
+    let total_tokens = cell_i64(corpus_rows, 0, 1).to_f64()
+    let avgdl = if total_docs > 0.0 && total_tokens > 0.0 {
+        total_tokens / total_docs
+    } else {
+        1.0
+    }
+
+    // Document frequency per unique query term via docs_fts (respecting column scope).
+    let df_where = match scope {
+        .Both => "docs_fts MATCH ?1",
+        .Raw => "docs_fts.raw_body MATCH ?1",
+        .Objective => "docs_fts.objective_body MATCH ?1",
+    }
+    let term_idfs: Map<str, f64> = Map.new()
+    for term in terms {
+        let single_expr = "\"$term\""
+        let df_rows = try {
+            db.query_params("SELECT count(*) FROM docs_fts WHERE $df_where", [bsqlite.OwnedVal.text(single_expr)])?
+        } catch {
+            err => fail db_err(err),
+        }
+        let df = cell_i64(df_rows, 0, 0).to_f64()
+        let raw_idf = std.f64.ln((total_docs - df + 0.5) / (df + 0.5))
+        let idf = if raw_idf < 1.0e-6 { 1.0e-6 } else { raw_idf }
+        let sp = tokenize_spans(term)
+        for tok in move sp {
+            term_idfs.insert(move tok.stem, idf)
+        }
+    }
+
+    // Fetch matching candidate documents using bsqlite FTS5 MATCH + date range filter.
+    let where_match = match scope {
+        .Both => "docs_fts MATCH ?1",
+        .Raw => "docs_fts.raw_body MATCH ?1",
+        .Objective => "docs_fts.objective_body MATCH ?1",
+    }
+    let since_val = match since {
+        .Some(d) => bsqlite.OwnedVal.text(std.time.format_date(d)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let until_val = match until {
+        .Some(d) => bsqlite.OwnedVal.text(std.time.format_date(d)),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let sql = "SELECT i.raw_path, i.doc_date, i.objective_mtime_ns, i.raw_text, i.objective_text, i.raw_tokens, i.objective_tokens FROM docs_fts JOIN indexed_docs i ON docs_fts.rowid = i.rowid WHERE $where_match AND (?2 IS NULL OR i.doc_date >= ?2) AND (?3 IS NULL OR i.doc_date <= ?3)"
+
+    let rows = try {
+        db.query_params(sql, [bsqlite.OwnedVal.text(match_expr), since_val, until_val])?
+    } catch {
+        err => fail db_err(err),
+    }
+
+    let hits: Vec<SearchHit> = []
+    for r in 0..rows.len() {
+        let raw_path = cell_str(rows, r, 0)
+        let doc_date_str = cell_str(rows, r, 1)
+        let doc_date = parse_strict_date(doc_date_str)?
+        let has_objective = cell_opt_i64(rows, r, 2).is_some()
+        let raw_body = cell_str(rows, r, 3)
+        let obj_body = cell_str(rows, r, 4)
+        let raw_toks = cell_i64(rows, r, 5)
+        let obj_toks = cell_i64(rows, r, 6)
+
+        let raw_spans = tokenize_spans(raw_body)
+        let obj_spans = tokenize_spans(obj_body)
+
+        // Exact SQLite FTS5 BM25 formula (negative: lower/more-negative = better rank).
+        let dl = (raw_toks + obj_toks).to_f64()
+        let score: f64 = 0.0
+        for q_stem in query_stems_vec {
+            let tf_count: u64 = match scope {
+                .Both => count_stem(raw_spans.view_of(), q_stem) + count_stem(obj_spans.view_of(), q_stem),
+                .Raw => count_stem(raw_spans.view_of(), q_stem),
+                .Objective => count_stem(obj_spans.view_of(), q_stem),
+            }
+            let tf = tf_count.to_f64()
+            if tf > 0.0 {
+                let idf = term_idfs.lookup(q_stem) ?? 1.0e-6
+                let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl)
+                score -= idf * (tf * (BM25_K1 + 1.0)) / denom
+            }
+        }
+
+        let empty_stems: Set<str> = Set.new()
+        let (in_raw, raw_snippet) = match scope {
+            .Objective => build_snippet(raw_body, raw_spans.view_of(), empty_stems),
+            _ => build_snippet(raw_body, raw_spans.view_of(), query_stems_set),
+        }
+        let (in_obj, obj_snippet_str) = match scope {
+            .Raw => build_snippet(obj_body, obj_spans.view_of(), empty_stems),
+            _ => build_snippet(obj_body, obj_spans.view_of(), query_stems_set),
+        }
+
+        let matched_in: SearchScope = if in_raw && in_obj {
+            .Both
+        } else if in_raw {
+            .Raw
+        } else {
+            .Objective
+        }
+        let objective_path: Option<str> = if has_objective {
+            let suffix = raw_path.strip_prefix("raw/") ?? raw_path.clone()
+            .Some("objective/$suffix")
+        } else {
+            .None
+        }
+        let objective_snippet: Option<str> = if has_objective {
+            .Some(obj_snippet_str)
+        } else {
+            .None
+        }
+
+        hits.push(SearchHit {
+            raw_path,
+            doc_date,
+            objective_path,
+            score,
+            matched_in,
+            raw_snippet,
+            objective_snippet,
+        })
+    }
+
+    // Order by score ASC (more negative first), doc_date DESC, raw_path ASC.
+    hits.sort_by { a, b =>
+        if a.score < b.score {
+            .Less
+        } else if a.score > b.score {
+            .Greater
+        } else {
+            let ad = std.time.days_from_civil(a.doc_date)
+            let bd = std.time.days_from_civil(b.doc_date)
+            if ad > bd {
+                .Less
+            } else if ad < bd {
+                .Greater
+            } else {
+                a.raw_path.cmp(b.raw_path)
+            }
+        }
+    }
+
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}

@@ -1,0 +1,393 @@
+namespace shaman
+
+/// A token span extracted from UTF-8 text alongside its folded, Porter-stemmed form.
+pub struct TokenSpan {
+    pub start: u64
+    pub end: u64
+    pub stem: str
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_word(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_unicode_word_char(c: u32) -> bool {
+    if c < 0x80u32 {
+        return is_ascii_word(c.to_u8())
+    }
+    // Exclude Latin-1 punctuation/symbols/controls (0x80..0xBF, 0xD7, 0xF7)
+    // and general punctuation/arrows/math/box-drawing/misc symbols (0x2000..0x2BFF).
+    if c <= 0xbfu32 || c == 0xd7u32 || c == 0xf7u32 { return false }
+    if c >= 0x2000u32 && c <= 0x2bffu32 { return false }
+    if c >= 0x3000u32 && c <= 0x303fu32 { return false }
+    if c >= 0xfe00u32 && c <= 0xfe6fu32 { return false }
+    if c >= 0xff00u32 && c <= 0xff0fu32 { return false }
+    if c >= 0xff1au32 && c <= 0xff20u32 { return false }
+    if c >= 0xff3bu32 && c <= 0xff40u32 { return false }
+    if c >= 0xff5bu32 && c <= 0xff65u32 { return false }
+    true
+}
+
+priv fn fold_scalar(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' {
+        return c + 32u32
+    }
+    // Common Latin-1 uppercase -> lowercase with simple diacritic folding matching unicode61.
+    if c >= 0xc0u32 && c <= 0xc5u32 { return 'a' }
+    if c == 0xc7u32 { return 'c' }
+    if c >= 0xc8u32 && c <= 0xcbu32 { return 'e' }
+    if c >= 0xccu32 && c <= 0xcfu32 { return 'i' }
+    if c == 0xd1u32 { return 'n' }
+    if c >= 0xd2u32 && c <= 0xd6u32 { return 'o' }
+    if c >= 0xd9u32 && c <= 0xdcu32 { return 'u' }
+    if c == 0xddu32 { return 'y' }
+    if c >= 0xe0u32 && c <= 0xe5u32 { return 'a' }
+    if c == 0xe7u32 { return 'c' }
+    if c >= 0xe8u32 && c <= 0xebu32 { return 'e' }
+    if c >= 0xecu32 && c <= 0xefu32 { return 'i' }
+    if c == 0xf1u32 { return 'n' }
+    if c >= 0xf2u32 && c <= 0xf6u32 { return 'o' }
+    if c >= 0xf9u32 && c <= 0xfcu32 { return 'u' }
+    if c == 0xfdu32 || c == 0xffu32 { return 'y' }
+    c
+}
+
+priv fn porter_is_vowel(c: u8, y_is_vowel: bool) -> bool {
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || (y_is_vowel && c == 'y')
+}
+
+priv fn porter_gobble_vc(buf: [u8; 64], off: u64, n: u64, prev_cons: bool) -> u64 {
+    let cons = prev_cons
+    let i: u64 = 0
+    while i < n {
+        cons = !porter_is_vowel(buf[off + i], cons)
+        if !cons { break }
+        i += 1
+    }
+    i += 1
+    while i < n {
+        cons = !porter_is_vowel(buf[off + i], cons)
+        if cons { return i + 1 }
+        i += 1
+    }
+    0
+}
+
+priv fn porter_m_gt0(buf: [u8; 64], n: u64) -> bool {
+    porter_gobble_vc(buf, 0, n, false) != 0
+}
+
+priv fn porter_m_gt1(buf: [u8; 64], n: u64) -> bool {
+    let k = porter_gobble_vc(buf, 0, n, false)
+    k != 0 && porter_gobble_vc(buf, k, n - k, true) != 0
+}
+
+priv fn porter_m_eq1(buf: [u8; 64], n: u64) -> bool {
+    let k = porter_gobble_vc(buf, 0, n, false)
+    k != 0 && porter_gobble_vc(buf, k, n - k, true) == 0
+}
+
+priv fn porter_ostar(buf: [u8; 64], n: u64) -> bool {
+    if n == 0 { return false }
+    let last = buf[n - 1]
+    if last == 'w' || last == 'x' || last == 'y' { return false }
+    let mask: u32 = 0u32
+    let cons = false
+    for i in 0..n {
+        cons = !porter_is_vowel(buf[i], cons)
+        let bit: u32 = if cons { 1u32 } else { 0u32 }
+        mask = ((mask << 1u32) + bit) & 7u32
+    }
+    mask == 5u32
+}
+
+priv fn porter_m_gt1_st(buf: [u8; 64], n: u64) -> bool {
+    n > 0 && (buf[n - 1] == 's' || buf[n - 1] == 't') && porter_m_gt1(buf, n)
+}
+
+priv fn porter_vowel(buf: [u8; 64], n: u64) -> bool {
+    for i in 0..n {
+        if porter_is_vowel(buf[i], i > 0) { return true }
+    }
+    false
+}
+
+priv fn porter_ends(buf: [u8; 64], n: u64, suf: [u8]) -> bool {
+    if n <= suf.len { return false }
+    let base = n - suf.len
+    for i in 0..suf.len {
+        if buf[base + i] != suf[i] { return false }
+    }
+    true
+}
+
+priv fn porter_set(mut buf: [u8; 64], stem: u64, rep: [u8]) -> u64 {
+    for i in 0..rep.len {
+        buf[stem + i] = rep[i]
+    }
+    stem + rep.len
+}
+
+priv fn porter_step1a(buf: [u8; 64], n: u64) -> u64 {
+    if n >= 2 && buf[n - 1] == 's' {
+        if buf[n - 2] == 'e' {
+            if (n > 4 && buf[n - 4] == 's' && buf[n - 3] == 's') || (n > 3 && buf[n - 3] == 'i') {
+                return n - 2
+            }
+            return n - 1
+        } else if buf[n - 2] != 's' {
+            return n - 1
+        }
+    }
+    n
+}
+
+priv fn porter_step1b(mut buf: [u8; 64], mut n: u64) -> bool {
+    if n < 2 { return false }
+    if buf[n - 2] == 'e' {
+        if porter_ends(buf, n, b"eed") {
+            if porter_m_gt0(buf, n - 3) { n = porter_set(mut buf, n - 3, b"ee") }
+        } else if porter_ends(buf, n, b"ed") {
+            if porter_vowel(buf, n - 2) {
+                n -= 2
+                return true
+            }
+        }
+    } else if buf[n - 2] == 'n' {
+        if porter_ends(buf, n, b"ing") {
+            if porter_vowel(buf, n - 3) {
+                n -= 3
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn porter_step1b2(mut buf: [u8; 64], mut n: u64) -> bool {
+    if n < 2 { return false }
+    match buf[n - 2] {
+        'a' => if porter_ends(buf, n, b"at") { n = porter_set(mut buf, n - 2, b"ate"); return true },
+        'b' => if porter_ends(buf, n, b"bl") { n = porter_set(mut buf, n - 2, b"ble"); return true },
+        'i' => if porter_ends(buf, n, b"iz") { n = porter_set(mut buf, n - 2, b"ize"); return true },
+        _ => {}
+    }
+    false
+}
+
+priv fn porter_rule_gt0(mut buf: [u8; 64], mut n: u64, suf: [u8], rep: [u8]) -> bool {
+    if !porter_ends(buf, n, suf) { return false }
+    let stem = n - suf.len
+    if porter_m_gt0(buf, stem) { n = porter_set(mut buf, stem, rep) }
+    true
+}
+
+priv fn porter_rule_gt1(mut n: u64, buf: [u8; 64], suf: [u8]) -> bool {
+    if !porter_ends(buf, n, suf) { return false }
+    if porter_m_gt1(buf, n - suf.len) { n -= suf.len }
+    true
+}
+
+priv fn porter_step2(mut buf: [u8; 64], mut n: u64) {
+    if n < 2 { return }
+    match buf[n - 2] {
+        'a' => {
+            if !porter_rule_gt0(mut buf, mut n, b"ational", b"ate") {
+                let _ = porter_rule_gt0(mut buf, mut n, b"tional", b"tion")
+            }
+        }
+        'c' => {
+            if !porter_rule_gt0(mut buf, mut n, b"enci", b"ence") {
+                let _ = porter_rule_gt0(mut buf, mut n, b"anci", b"ance")
+            }
+        }
+        'e' => { let _ = porter_rule_gt0(mut buf, mut n, b"izer", b"ize") }
+        'g' => { let _ = porter_rule_gt0(mut buf, mut n, b"logi", b"log") }
+        'l' => {
+            if porter_rule_gt0(mut buf, mut n, b"bli", b"ble") { return }
+            if porter_rule_gt0(mut buf, mut n, b"alli", b"al") { return }
+            if porter_rule_gt0(mut buf, mut n, b"entli", b"ent") { return }
+            if porter_rule_gt0(mut buf, mut n, b"eli", b"e") { return }
+            let _ = porter_rule_gt0(mut buf, mut n, b"ousli", b"ous")
+        }
+        'o' => {
+            if porter_rule_gt0(mut buf, mut n, b"ization", b"ize") { return }
+            if porter_rule_gt0(mut buf, mut n, b"ation", b"ate") { return }
+            let _ = porter_rule_gt0(mut buf, mut n, b"ator", b"ate")
+        }
+        's' => {
+            if porter_rule_gt0(mut buf, mut n, b"alism", b"al") { return }
+            if porter_rule_gt0(mut buf, mut n, b"iveness", b"ive") { return }
+            if porter_rule_gt0(mut buf, mut n, b"fulness", b"ful") { return }
+            let _ = porter_rule_gt0(mut buf, mut n, b"ousness", b"ous")
+        }
+        't' => {
+            if porter_rule_gt0(mut buf, mut n, b"aliti", b"al") { return }
+            if porter_rule_gt0(mut buf, mut n, b"iviti", b"ive") { return }
+            let _ = porter_rule_gt0(mut buf, mut n, b"biliti", b"ble")
+        }
+        _ => {}
+    }
+}
+
+priv fn porter_step3(mut buf: [u8; 64], mut n: u64) {
+    if n < 2 { return }
+    match buf[n - 2] {
+        'a' => { let _ = porter_rule_gt0(mut buf, mut n, b"ical", b"ic") }
+        's' => { let _ = porter_rule_gt0(mut buf, mut n, b"ness", b"") }
+        't' => {
+            if !porter_rule_gt0(mut buf, mut n, b"icate", b"ic") {
+                let _ = porter_rule_gt0(mut buf, mut n, b"iciti", b"ic")
+            }
+        }
+        'u' => { let _ = porter_rule_gt0(mut buf, mut n, b"ful", b"") }
+        'v' => { let _ = porter_rule_gt0(mut buf, mut n, b"ative", b"") }
+        'z' => { let _ = porter_rule_gt0(mut buf, mut n, b"alize", b"al") }
+        _ => {}
+    }
+}
+
+priv fn porter_step4(buf: [u8; 64], mut n: u64) {
+    if n < 2 { return }
+    match buf[n - 2] {
+        'a' => { let _ = porter_rule_gt1(mut n, buf, b"al") }
+        'c' => {
+            if !porter_rule_gt1(mut n, buf, b"ance") {
+                let _ = porter_rule_gt1(mut n, buf, b"ence")
+            }
+        }
+        'e' => { let _ = porter_rule_gt1(mut n, buf, b"er") }
+        'i' => { let _ = porter_rule_gt1(mut n, buf, b"ic") }
+        'l' => {
+            if !porter_rule_gt1(mut n, buf, b"able") {
+                let _ = porter_rule_gt1(mut n, buf, b"ible")
+            }
+        }
+        'n' => {
+            if porter_rule_gt1(mut n, buf, b"ant") { return }
+            if porter_rule_gt1(mut n, buf, b"ement") { return }
+            if porter_rule_gt1(mut n, buf, b"ment") { return }
+            let _ = porter_rule_gt1(mut n, buf, b"ent")
+        }
+        'o' => {
+            if porter_ends(buf, n, b"ion") {
+                if porter_m_gt1_st(buf, n - 3) { n -= 3 }
+            } else {
+                let _ = porter_rule_gt1(mut n, buf, b"ou")
+            }
+        }
+        's' => { let _ = porter_rule_gt1(mut n, buf, b"ism") }
+        't' => {
+            if !porter_rule_gt1(mut n, buf, b"ate") {
+                let _ = porter_rule_gt1(mut n, buf, b"iti")
+            }
+        }
+        'u' => { let _ = porter_rule_gt1(mut n, buf, b"ous") }
+        'v' => { let _ = porter_rule_gt1(mut n, buf, b"ive") }
+        'z' => { let _ = porter_rule_gt1(mut n, buf, b"ize") }
+        _ => {}
+    }
+}
+
+/// Stem a lowercased UTF-8 token using SQLite FTS5's exact Porter algorithm.
+pub fn porter_stem(word: str) -> str {
+    let n = word.len()
+    if n <= 2 || n > 64 { return word.clone() }
+    let buf: [u8; 64] = [0u8; 64]
+    for i in 0..n {
+        let b = word.byte(i)
+        if b >= 0x80u8 { return word.clone() }
+        buf[i] = b
+    }
+    n = porter_step1a(buf, n)
+    if porter_step1b(mut buf, mut n) {
+        if !porter_step1b2(mut buf, mut n) {
+            if n >= 2 {
+                let c = buf[n - 1]
+                if !porter_is_vowel(c, false) && c != 'l' && c != 's' && c != 'z' && c == buf[n - 2] {
+                    n -= 1
+                } else if porter_m_eq1(buf, n) && porter_ostar(buf, n) {
+                    buf[n] = 'e'
+                    n += 1
+                }
+            }
+        }
+    }
+    if n >= 1 && buf[n - 1] == 'y' && porter_vowel(buf, n - 1) {
+        buf[n - 1] = 'i'
+    }
+    porter_step2(mut buf, mut n)
+    porter_step3(mut buf, mut n)
+    porter_step4(buf, mut n)
+    if n >= 1 && buf[n - 1] == 'e' {
+        if porter_m_gt1(buf, n - 1) || (porter_m_eq1(buf, n - 1) && !porter_ostar(buf, n - 1)) {
+            n -= 1
+        }
+    }
+    if n > 1 && buf[n - 1] == 'l' && buf[n - 2] == 'l' && porter_m_gt1(buf, n - 1) {
+        n -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for j in 0..n {
+        out.push_byte(buf[j])
+    }
+    out.to_str() ?? word.clone()
+}
+
+/// Tokenize UTF-8 text into word spans with folded, Porter-stemmed terms.
+pub fn tokenize_spans(text: str) -> Vec<TokenSpan> {
+    let spans: Vec<TokenSpan> = []
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char(text, pos)
+        if !is_unicode_word_char(d.c) {
+            pos += d.len
+            continue
+        }
+        let start = pos
+        let folded = std.bytes.Bytes.with_capacity(16)
+        while pos < n {
+            let cur = std.text.decode_char(text, pos)
+            if !is_unicode_word_char(cur.c) { break }
+            let fc = fold_scalar(cur.c)
+            if fc < 0x80u32 {
+                folded.push_byte(fc.to_u8())
+            } else {
+                folded.push_str(std.text.from_scalar(fc))
+            }
+            pos += cur.len
+        }
+        let raw_folded = folded.to_str() ?? ""
+        let stem = porter_stem(raw_folded)
+        spans.push(TokenSpan { start, end: pos, stem })
+    }
+    spans
+}
+
+/// Extract literal alphanumeric query terms (matching Python `re.findall(r"[^\W_]+", query)`).
+pub fn extract_query_terms(query: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    let n = query.len()
+    let pos: u64 = 0
+    while pos < n {
+        let d = std.text.decode_char(query, pos)
+        if !is_unicode_word_char(d.c) {
+            pos += d.len
+            continue
+        }
+        let start = pos
+        while pos < n {
+            let cur = std.text.decode_char(query, pos)
+            if !is_unicode_word_char(cur.c) { break }
+            pos += cur.len
+        }
+        let slice: view str = query[start..pos]
+        terms.push(slice.to_owned())
+    }
+    terms
+}
