@@ -1,13 +1,19 @@
+<div align="center">
+
+<img src="art/shaman.webp" alt="A terminal: two notes are logged, then a search for review finds both" width="900">
+
 # Shaman
 
-Shaman keeps original notes in local text files. It searches each note and its optional plain-language description together.
-It also prepares prompts for six summaries that cover different time periods.
+**Local memory for you and your AI agents, in plain text files.**
 
-This branch (`port/blood`) implements Shaman in native [Blood 0.0.19](https://github.com/anomalyco/blood) using first-party `bsqlite` (SQLite FTS5), `jsonrpc` (MCP stdio), and `walk`, with zero Python runtime dependencies and sub-millisecond CLI startup.
+</div>
 
-## Quick start
 
-Build the native binary from the repository root using Blood 0.0.19 (`blood`):
+Shaman keeps your notes as text files and searches them. It also writes prompts that turn the notes into six summaries, from three days to one year. It is one [Blood](https://github.com/anomalyco/blood) program, and it never calls a model by itself.
+
+## Get started
+
+You need Blood 0.0.19 and Clang 16+.
 
 ```sh
 blood build -o ./shaman
@@ -15,78 +21,76 @@ export SHAMAN_DIR="$HOME/shaman-vault"
 ./shaman init
 ./shaman log "Moved the review to Friday."
 ./shaman search "review"
-./shaman list
 ```
 
-Set `--dir PATH` before the command to select a different vault.
-Shaman uses the current directory when neither `--dir` nor `SHAMAN_DIR` specifies a vault.
+Without `SHAMAN_DIR` or `--dir PATH`, Shaman uses the current directory.
 
-## Recall a note
+## Commands
 
-The `raw/` directory holds UTF-8 Markdown and text files. Each log entry uses Coordinated Universal Time (UTC).
-Imported notes can use subdirectories. Shaman reads the source date from a valid `YYYY-MM-DD` filename prefix.
-For other filenames, it uses the UTC file modification date.
+| Command | Does |
+|---|---|
+| `init` | Makes the folders and empty summaries |
+| `log TEXT` | Adds a note to today's file |
+| `search QUERY` | Shows the best 5 matches in notes and descriptions. `-n` changes the number. |
+| `list` | Lists notes. `--since` and `--until` set the dates, both included. |
+| `read TARGET` | Prints one note and its description. `--no-objective` leaves the description out. |
+| `objective TARGET` | Prints a prompt for a plain-language description |
+| `rollup TIMEFRAME` | Prints a prompt for one summary |
+| `context` | Prints all six summaries, longest period first |
+| `mcp` | Starts the server for agents |
 
-```sh
-./shaman read "$(date -u +%F)" --no-objective
-./shaman search "review" --scope raw -n 3
-./shaman list --since 2026-12-01 --until 2026-12-02
-```
+## The vault
 
-Both date limits include the specified date. A search updates the local SQLite FTS5 index (`.shaman_bm25.db`, powered by first-party `bsqlite` with `porter unicode61`) and ranks matches with the BM25 text relevance algorithm.
-Each result identifies its raw file and shows the matching text.
-Shaman rebuilds the index after you remove `.shaman_bm25.db`.
-For a vault with an existing `.gitignore`, add `.shaman_bm25.db*` to exclude the index files.
+| Folder | Contents |
+|---|---|
+| `raw/` | Your notes, as `.md` or `.txt`. You can add your own files and subfolders. |
+| `objective/` | A plain-language description of each note |
+| `headspace/` | The six summaries |
 
-## Add a plain-language description
+A file name that starts with `YYYY-MM-DD` sets the date of the note. Other files use the date they were last changed. All dates are UTC.
 
-1. Run `./shaman objective "$(date -u +%F)"` to print the rewrite prompt for today's note.
-2. Give the prompt to your chosen model.
-3. Review the response and save it under `objective/` at the same relative path as its source.
+The search index is `.shaman_bm25.db`. Shaman builds it again if you delete it. If your vault already has a `.gitignore`, add `.shaman_bm25.db*` to it.
 
-For example, `objective/notes/review.txt` describes `raw/notes/review.txt`.
-Search can find a term such as `avoid` through the word `avoidance` in the description.
-Use `--scope objective` to search descriptions. The default scope searches both columns with equal weight.
-The `list` command marks a description as stale when its source file has a later modification time.
+## Describe a note
 
-## Update a summary
+A description helps search find words that the note doesn't use.
 
-1. Run `./shaman rollup 3day` to print a prompt with three UTC dates of source text.
-2. Review the model's response and save it as `headspace/3day.md`.
-3. Commit the summary in the vault's Git repository to make this version available to longer summaries.
-4. Repeat the process for the longer periods that you need.
+1. Run `./shaman objective "$(date -u +%F)"` and give the prompt to your model.
+2. Check the answer. Save it in `objective/` under the same path as the note.
 
-| Summary | Days | Input from a shorter period |
-| --- | ---: | --- |
-| `3day` | 3 | Full raw notes and descriptions |
+`list` marks a description as stale when the note is newer. `search --scope raw` or `--scope objective` searches only one of the two.
+
+## Write a summary
+
+1. Run `./shaman rollup 3day` and give the prompt to your model.
+2. Check the answer. Save it as `headspace/3day.md`.
+3. Optional: run `git init` in the vault once, then commit each summary. Longer summaries then read its older versions too.
+
+| Summary | Days | Built from |
+|---|---:|---|
+| `3day` | 3 | All notes and descriptions |
 | `weekly` | 7 | `3day` |
 | `biweekly` | 14 | `weekly` |
 | `monthly` | 30 | `biweekly` |
 | `quarterly` | 90 | `monthly` |
 | `yearly` | 365 | `quarterly` |
 
-Each longer prompt includes dated excerpts across its full window, the shorter summary, and available committed versions of that summary.
-When Git history is unavailable, the prompt uses the current files and the dated excerpts.
-The prompt also includes the current summary and its parent, when one exists.
-It requests a summary of up to 600 words with dated evidence for changes and conflicts.
-
-Run `./shaman context` to read the six summaries, starting with the longest period.
-A summary becomes stale when its age exceeds its window. A missing or invalid update time also marks it as stale.
+Longer summaries also get dated excerpts from the notes. A summary is stale when it is older than its period, or when its update time is missing.
 
 ## Connect an agent
 
-Start the Model Context Protocol (MCP) server with `./shaman --dir /path/to/vault mcp`.
-Configure the client to run that command and communicate through standard input and output (newline-delimited JSON-RPC 2.0 via first-party `jsonrpc`).
-The `shaman://headspace` resource provides the full summary stack.
-The server also exposes `get_headspace`, `search_raw`, `list_raw`, `read_raw`, `log_raw`, `prepare_objective`, and `prepare_rollup`.
+Add this command to your agent as a Model Context Protocol (MCP) server that uses standard input and output:
 
-## Development
+```sh
+./shaman --dir /path/to/vault mcp
+```
+
+The resource `shaman://headspace` holds all six summaries. The tools are `get_headspace`, `search_raw`, `list_raw`, `read_raw`, `log_raw`, `prepare_objective` and `prepare_rollup`.
+
+## Work on it
 
 ```sh
 blood check
 blood test
 blood lint src/
-blood build -o ./shaman
 ```
-
-Core vault tests run hermetically in memory using Blood's `std.sys.MemFs`, `std.sys.Clock.Test`, `std.sys.Env.Test`, `std.sys.Stdio.Capture`, and `std.sys.Process.Test` providers with zero real-disk fixtures, alongside an integration test for nested Git vault history.
