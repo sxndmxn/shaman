@@ -2,5 +2,6 @@ Package {
     name: "shaman"
     version: "0.1.0"
     entry: "shaman.main"
+    toolchain: "0.0.20"
     deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "jsonrpc", source: .Blood }, Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
 }
