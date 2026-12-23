@@ -13,7 +13,7 @@ Shaman keeps your notes as text files and searches them. It also writes prompts 
 
 ## Get started
 
-You need Blood 0.0.19 and Clang 16+.
+You need Blood 0.0.20 and Clang 16+.
 
 ```sh
 blood build -o ./shaman
