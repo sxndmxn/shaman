@@ -1,31 +1,49 @@
-<div align="center">
+# shaman
 
-<img src="art/shaman.webp" alt="A terminal: two notes are logged, then a search for review finds both" width="900">
-
-# Shaman
+[![Written in Blood](https://img.shields.io/badge/written_in-Blood-b3202a.svg)](https://github.com/anomalyco/blood)
 
 **Local memory for you and your AI agents, in plain text files.**
 
-</div>
+```bash
+./shaman search "review"
+```
 
+![A terminal: two notes are logged, then a search for review finds both](art/shaman.webp)
 
-Shaman keeps your notes as text files and searches them. It also writes prompts that turn the notes into six summaries, from three days to one year. It is one [Blood](https://github.com/anomalyco/blood) program, and it never calls a model by itself.
+shaman keeps your notes as text files and searches them.
+It also writes prompts that turn the notes into six summaries, from three days to one year. It never calls a model by itself.
 
-## Get started
+## Install
 
-You need Blood 0.0.20 and Clang 16+.
+Install these tools first:
 
-```sh
+- [Blood](https://github.com/anomalyco/blood) 0.0.20
+- Clang 16 or later
+
+Then build the program:
+
+```bash
+git clone https://github.com/sxndmxn/shaman.git
+cd shaman
 blood build -o ./shaman
+```
+
+The project pins Blood 0.0.20. With a later version, run `blood toolchain install 0.0.20` once, and put `BLOOD_TOOLCHAIN=0.0.20` before each build command:
+
+```bash
+BLOOD_TOOLCHAIN=0.0.20 blood build -o ./shaman
+```
+
+## Use
+
+```bash
 export SHAMAN_DIR="$HOME/shaman-vault"
 ./shaman init
 ./shaman log "Moved the review to Friday."
 ./shaman search "review"
 ```
 
-Without `SHAMAN_DIR` or `--dir PATH`, Shaman uses the current directory.
-
-## Commands
+Without `SHAMAN_DIR` or `--dir PATH`, shaman uses the current directory.
 
 | Command | Does |
 |---|---|
@@ -39,6 +57,16 @@ Without `SHAMAN_DIR` or `--dir PATH`, Shaman uses the current directory.
 | `context` | Prints all six summaries, longest period first |
 | `mcp` | Starts the server for agents |
 
+## Connect an agent
+
+Add this command to your agent as a Model Context Protocol (MCP) server that uses standard input and output:
+
+```bash
+./shaman --dir /path/to/vault mcp
+```
+
+The resource `shaman://headspace` holds all six summaries. The tools are `get_headspace`, `search_raw`, `list_raw`, `read_raw`, `log_raw`, `prepare_objective` and `prepare_rollup`.
+
 ## The vault
 
 | Folder | Contents |
@@ -49,7 +77,7 @@ Without `SHAMAN_DIR` or `--dir PATH`, Shaman uses the current directory.
 
 A file name that starts with `YYYY-MM-DD` sets the date of the note. Other files use the date they were last changed. All dates are UTC.
 
-The search index is `.shaman_bm25.db`. Shaman builds it again if you delete it. If your vault already has a `.gitignore`, add `.shaman_bm25.db*` to it.
+The search index is `.shaman_bm25.db`. shaman builds it again if you delete it. If your vault already has a `.gitignore`, add `.shaman_bm25.db*` to it.
 
 ## Describe a note
 
@@ -77,19 +105,9 @@ A description helps search find words that the note doesn't use.
 
 Longer summaries also get dated excerpts from the notes. A summary is stale when it is older than its period, or when its update time is missing.
 
-## Connect an agent
-
-Add this command to your agent as a Model Context Protocol (MCP) server that uses standard input and output:
-
-```sh
-./shaman --dir /path/to/vault mcp
-```
-
-The resource `shaman://headspace` holds all six summaries. The tools are `get_headspace`, `search_raw`, `list_raw`, `read_raw`, `log_raw`, `prepare_objective` and `prepare_rollup`.
-
 ## Work on it
 
-```sh
+```bash
 blood check
 blood test
 blood lint src/
