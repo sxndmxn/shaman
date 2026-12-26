@@ -17,7 +17,7 @@ It also writes prompts that turn the notes into six summaries, from three days t
 
 Install these tools first:
 
-- [Blood](https://github.com/anomalyco/blood) 0.0.20
+- [Blood](https://github.com/anomalyco/blood) 0.0.23
 - Clang 16 or later
 
 Then build the program:
@@ -28,10 +28,10 @@ cd shaman
 blood build -o ./shaman
 ```
 
-The project pins Blood 0.0.20. With a later version, run `blood toolchain install 0.0.20` once, and put `BLOOD_TOOLCHAIN=0.0.20` before each build command:
+The project pins Blood 0.0.23. With a later version, run `blood toolchain install 0.0.23` once, and put `BLOOD_TOOLCHAIN=0.0.23` before each build command:
 
 ```bash
-BLOOD_TOOLCHAIN=0.0.20 blood build -o ./shaman
+BLOOD_TOOLCHAIN=0.0.23 blood build -o ./shaman
 ```
 
 ## Use
